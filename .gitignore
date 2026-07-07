@@ -1,0 +1,42 @@
+# Ambientes virtuais
+venv/
+.venv/
+env/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+
+# Testes e cobertura
+.pytest_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+
+# Build/empacotamento
+dist/
+build/
+*.egg-info/
+
+# Segredos e ambiente local — nunca commitar
+.env
+.env.*
+!.env.example
+*_DO_NOT_COMMIT*
+*.pem
+*.key
+secrets/
+
+# Editor/OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Artefatos gerados pela própria ferramenta em uso real (não são parte do pacote)
+.dbbridge_backups/

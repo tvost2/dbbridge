@@ -1,0 +1,55 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dbbridge"
+version = "0.1.0"
+description = "Plataforma genérica de conversão/análise/migração entre bancos de dados via Intermediate Representation (IR) canônica — SQLite, PostgreSQL, MySQL (em progresso), SQL Server (planejado)."
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+authors = [{ name = "Otavio R Santana", email = "tvostrodrigues8@gmail.com" }]
+keywords = ["sql", "sqlite", "postgresql", "mysql", "migration", "ir", "database"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Database",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+]
+dependencies = [
+    "psycopg[binary]>=3.1",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=7.0", "pytest-cov>=4.0", "ruff>=0.6", "build>=1.0", "twine>=5.0"]
+
+[project.urls]
+Homepage = "https://github.com/tvost2/dbbridge"
+Repository = "https://github.com/tvost2/dbbridge"
+Issues = "https://github.com/tvost2/dbbridge/issues"
+Documentation = "https://github.com/tvost2/dbbridge/blob/main/docs/guide.md"
+Changelog = "https://github.com/tvost2/dbbridge/blob/main/CHANGELOG.md"
+
+[project.scripts]
+dbbridge = "dbbridge.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["dbbridge*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F"]
