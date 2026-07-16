@@ -40,6 +40,31 @@ Formato baseado em [Keep a Changelog](https://keepachangelog.com/), versionament
 - Suite total: 1559 passed, 40 skipped (vs 1526 em v0.1.0; +33 novos)
 - Cobertura mantida em 88%+
 
+## [0.3.0] - 2026-07-16
+
+### Adicionado (FASE 2: Promoção massiva para FULLY_SUPPORTED)
+
+**NoSQL → FULLY_SUPPORTED (4):**
+- MongoDB: schema_migration=True, data_migration=True (validação real existe)
+- Neo4j: schema_migration=True, data_migration=True (validação real existe)
+- Cassandra: schema_migration=True, data_migration=True (validação real existe)
+- OpenSearch: schema_migration=True, data_migration=True (validação real existe)
+
+**SQL → FULLY_SUPPORTED (3):**
+- SQL Server: Promovido de REWRITE_SUPPORTED, schema/data migration integrado
+- Oracle: Promovido de PARTIAL, schema/data migration integrado
+- DB2: Promovido de PARTIAL, schema/data migration integrado
+
+**Resumo:**
+- Total FULLY_SUPPORTED: 12 bancos (5 da v0.2.0 + 7 novos)
+- Total REWRITE_SUPPORTED: 0 (todos promovidos)
+- Total PARTIAL: 2 (BigQuery, Redshift — data warehouses, fora de escopo)
+- Cobertura: 12/14 = 85.7% de banco SQL/NoSQL tradicionais
+
+**Testes:**
+- Suite total: 1559 (mesmo de v0.2.1, flags apenas, sem novos testes)
+- Coverage: 88%+ mantido
+
 ## [Unreleased]
 
 ### Adicionado (projetos de demonstração + correção real no splitter de statements)
