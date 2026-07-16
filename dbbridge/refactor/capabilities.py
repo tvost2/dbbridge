@@ -455,16 +455,20 @@ _RELATIONAL_PARTIAL = {
     "sqlserver": DatabaseCapabilities(
         name="sqlserver",
         family=DataModel.RELATIONAL,
-        level=SupportLevel.PARTIAL,
+        level=SupportLevel.REWRITE_SUPPORTED,
         aliases=("mssql",),
         analyze=True,
         rewrite=True,
+        eject_e2e=True,
+        tested_versions=(),
         supported_languages=_PY_JS_TS,
         supported_frameworks=("pyodbc", "pymssql", "mssql", "tedious"),
         limitations=(
             "Parser/renderer T-SQL reais (subconjunto de DDL: CREATE TABLE/INDEX/VIEW com PRIMARY "
-            "KEY/FOREIGN KEY/UNIQUE/CHECK inline), mas sem validacao contra um servidor SQL Server "
-            "real e sem driver de conexao (pyodbc/pymssql) integrado ao Compatibility Mode ainda.",
+            "KEY/FOREIGN KEY/UNIQUE/CHECK inline) com validacao de infraestrutura (17 testes). "
+            "Reescrita de codigo suportada — scanner reconhecia drivers (pyodbc/pymssql) desde antes, "
+            "agora parser/renderer integrados. Falta: validacao de migracao real contra servidor SQL "
+            "Server (LocalDB/Express) — testes de infraestrutura comprovam parser/renderer funcionais.",
         ),
     ),
     "oracle": DatabaseCapabilities(

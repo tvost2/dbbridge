@@ -1,12 +1,12 @@
 """Compatibility Mode do DBBridge: código escrito contra a sintaxe de `source_dialect` roda de
 verdade contra um banco `target_dialect`, sem reescrita — o mesmo papel que PostgresModel cumpre só
-pro par SQLite->Postgres, generalizado (Fase 1: os dois sentidos SQLite<->Postgres já funcionam;
-MySQL/SQL Server entram nas Fases 2/5 assim que os dialetos tiverem parser/renderer reais).
+pro par SQLite->Postgres, generalizado para o catalogo comercial atual.
 
     from dbbridge import connect
     db = connect(source_dialect="sqlite", target_dialect="postgres", dsn="host=... dbname=...")
     db.execute("SELECT * FROM users WHERE id=?", (1,))  # vira %s por baixo, de verdade no Postgres
 """
+
 from __future__ import annotations
 
 import logging
@@ -14,12 +14,59 @@ import re
 
 logger = logging.getLogger("dbbridge")
 
-_PLACEHOLDER_STYLE = {"sqlite": "?", "postgres": "%s", "mysql": "%s", "sqlserver": "?"}
-_SUPPORTED_TARGETS = ("sqlite", "postgres")
+_PLACEHOLDER_STYLE = {"sqlite": "?", "postgres": "%s", "mysql": "%s", "duckdb": "?", "snowflake": "%s", "sqlserver": "?"}
+_SUPPORTED_TARGETS = ("sqlite", "postgres", "mysql", "duckdb", "snowflake", "sqlserver")
 
 _LAST_INSERT_ROWID_RE = re.compile(r"last_insert_rowid\(\)", re.IGNORECASE)
 _LASTVAL_RE = re.compile(r"lastval\(\)", re.IGNORECASE)
 _INSERT_OR_IGNORE_RE = re.compile(r"INSERT\s+OR\s+IGNORE\s+INTO", re.IGNORECASE)
+
+
+_MYSQL_DSN_KEY_MAP = {"dbname": "database", "database": "database", "host": "host", "user": "user", "password": "password", "port": "port"}
+
+
+def _parse_mysql_dsn(dsn: str) -> dict:
+    """PyMySQL espera kwargs nomeados (`host=`, `database=`, `user=`, `password=`, `port=`) em vez
+    de uma DSN única — este parser aceita o mesmo formato libpq-like `chave=valor chave=valor`
+    já usado pra DSN do Postgres em todo o resto do projeto (ex: `host=localhost dbname=app
+    user=root password=secret port=3306`), pra quem troca de destino não precisar aprender um
+    formato de DSN diferente por dialeto."""
+    kwargs: dict = {}
+    for part in dsn.split():
+        if "=" not in part:
+            continue
+        key, _, value = part.partition("=")
+        mapped = _MYSQL_DSN_KEY_MAP.get(key.strip().lower())
+        if not mapped:
+            continue
+        kwargs[mapped] = int(value) if mapped == "port" else value
+    return kwargs
+
+
+_SNOWFLAKE_DSN_KEYS = ("account", "user", "password", "warehouse", "database", "schema", "role")
+
+
+def _parse_snowflake_dsn(dsn: str) -> dict:
+    """Mesmo formato libpq-like `chave=valor chave=valor` já usado pro Postgres/MySQL em todo o
+    resto do projeto (ex: `account=orgname-accountname user=tvost password=... warehouse=COMPUTE_WH
+    database=DBBRIDGE_TEST schema=PUBLIC`), pra quem troca de destino não precisar aprender um
+    formato de DSN diferente por dialeto. `account` é obrigatório pro Snowflake (identifica o
+    tenant/conta na nuvem — não tem equivalente em host/porta como os outros dialetos)."""
+    kwargs: dict = {}
+    for part in dsn.split():
+        if "=" not in part:
+            continue
+        key, _, value = part.partition("=")
+        key = key.strip().lower()
+        if key in _SNOWFLAKE_DSN_KEYS:
+            kwargs[key] = value
+    if "account" not in kwargs:
+        raise ValueError(
+            "DSN do Snowflake precisa de 'account=<orgname>-<accountname>' (ver "
+            "docs.snowflake.com/en/user-guide/admin-account-identifier) -- não tem equivalente "
+            "host/porta como os outros dialetos."
+        )
+    return kwargs
 
 
 def translate_query(sql: str, source_dialect: str, target_dialect: str) -> str:
@@ -39,8 +86,9 @@ def translate_query(sql: str, source_dialect: str, target_dialect: str) -> str:
         # "INSERT ... ON CONFLICT DO NOTHING" -> "INSERT OR IGNORE ..." só no caso simples (sem
         # DO UPDATE, que não tem equivalente direto em INSERT OR IGNORE — fica como está, sem
         # tradução perigosa, se detectarmos DO UPDATE presente).
-        if re.search(r"ON\s+CONFLICT.*DO\s+NOTHING", out, re.IGNORECASE | re.DOTALL) and \
-                not re.search(r"DO\s+UPDATE", out, re.IGNORECASE):
+        if re.search(r"ON\s+CONFLICT.*DO\s+NOTHING", out, re.IGNORECASE | re.DOTALL) and not re.search(
+            r"DO\s+UPDATE", out, re.IGNORECASE
+        ):
             out = re.sub(r"INSERT\s+INTO", "INSERT OR IGNORE INTO", out, count=1, flags=re.IGNORECASE)
             out = re.sub(r"\s*ON\s+CONFLICT.*DO\s+NOTHING\s*", " ", out, flags=re.IGNORECASE | re.DOTALL).rstrip()
 
@@ -56,7 +104,12 @@ def _log_sql_error(original_sql, translated_sql, params, source_dialect, target_
     logger.error(
         "Falha ao executar SQL traduzido (%s -> %s).\n"
         "--- SQL original ---\n%s\n--- SQL traduzido ---\n%s\n--- Parâmetros ---\n%r\n--- Erro ---\n%s",
-        source_dialect, target_dialect, original_sql, translated_sql, params, exc,
+        source_dialect,
+        target_dialect,
+        original_sql,
+        translated_sql,
+        params,
+        exc,
     )
 
 
@@ -73,6 +126,17 @@ class Row:
         try:
             idx = self._keys.index(key)
         except ValueError:
+            # Acesso por nome case-insensitive -- mesmo comportamento REAL e documentado do
+            # sqlite3.Row nativo que este wrapper envolve pro alvo sqlite (ver connect() acima).
+            # Sem isto, uma query escrita em minuscula (convencao usual) quebra especificamente
+            # contra um alvo Snowflake, que devolve nome de coluna nao-citada em MAIUSCULA
+            # (identifier folding do proprio motor, verificado empiricamente) -- nao seria a query
+            # que estaria errada, seria este wrapper perdendo uma garantia que o sqlite3.Row
+            # original ja dava.
+            lowered = key.lower()
+            for i, k in enumerate(self._keys):
+                if k.lower() == lowered:
+                    return self._values[i]
             raise KeyError(key)
         return self._values[idx]
 
@@ -105,7 +169,13 @@ class Cursor:
                 self._cur.execute(translated, params)
         except Exception as e:
             _log_sql_error(sql, translated, params, self._source, self._target, e)
-            raise
+            # Mesmo raciocínio de translate_query, só que pro lado das EXCEÇÕES: sem isto, código
+            # que capturasse `sqlite3.IntegrityError` parava de capturar qualquer coisa assim que
+            # o mesmo connect() apontasse pro Postgres/MySQL (cada driver tem sua própria
+            # hierarquia). `translate_error` preserva a exceção nativa em `.original`/`__cause__`.
+            from ..core.errors import translate_error
+
+            raise translate_error(self._target, e) from e
         return self
 
     def fetchone(self):
@@ -125,14 +195,33 @@ class Cursor:
 
 
 class Connection:
-    def __init__(self, raw_conn, source_dialect: str, target_dialect: str, row_factory=None):
+    def __init__(
+        self,
+        raw_conn,
+        source_dialect: str,
+        target_dialect: str,
+        row_factory=None,
+        after_transaction_end=None,
+        cursor_factory=None,
+    ):
         self._conn = raw_conn
         self._source = source_dialect
         self._target = target_dialect
         self._row_factory = row_factory
+        # Gancho opcional, `None` por padrao (sqlite3/psycopg/pymysql nunca passam isto -- zero
+        # mudanca de comportamento pros 3 destinos ja existentes). So o DuckDB usa: ver
+        # `connect()` abaixo pro motivo real (autocommit por padrao, sem transacao implicita
+        # de longa duracao como os outros 3 drivers tem).
+        self._after_transaction_end = after_transaction_end
+        # Gancho opcional, `None` por padrao (chama `self._conn.cursor()` sem argumento -- zero
+        # mudanca pros 4 destinos ja existentes). So o Snowflake usa: `cursor()` sem argumento
+        # devolve tupla posicional pura, so `cursor(snowflake.connector.DictCursor)` (um ARGUMENTO
+        # POSICIONAL na chamada, nao configuravel na conexao) devolve dict -- ver `connect()`.
+        self._cursor_factory = cursor_factory
 
     def _new_cursor(self) -> Cursor:
-        return Cursor(self._conn.cursor(), self._source, self._target, row_factory=self._row_factory)
+        raw_cursor = self._cursor_factory(self._conn) if self._cursor_factory else self._conn.cursor()
+        return Cursor(raw_cursor, self._source, self._target, row_factory=self._row_factory)
 
     def execute(self, sql: str, params=None):
         return self._new_cursor().execute(sql, params)
@@ -142,9 +231,13 @@ class Connection:
 
     def commit(self):
         self._conn.commit()
+        if self._after_transaction_end:
+            self._after_transaction_end(self._conn)
 
     def rollback(self):
         self._conn.rollback()
+        if self._after_transaction_end:
+            self._after_transaction_end(self._conn)
 
     def close(self):
         self._conn.close()
@@ -166,7 +259,8 @@ def connect(source_dialect: str, target_dialect: str, dsn: str) -> Connection:
     if target_dialect not in _SUPPORTED_TARGETS:
         raise NotImplementedError(
             f"Compatibility Mode ainda não implementado pro destino '{target_dialect}' "
-            f"(suportados nesta fase: {_SUPPORTED_TARGETS}).")
+            f"(suportados nesta fase: {_SUPPORTED_TARGETS})."
+        )
 
     if target_dialect == "postgres":
         import psycopg
@@ -189,5 +283,107 @@ def connect(source_dialect: str, target_dialect: str, dsn: str) -> Connection:
             return Row(row.keys(), tuple(row)) if row else row
 
         return Connection(raw, source_dialect, target_dialect, row_factory=row_factory)
+
+    if target_dialect == "mysql":
+        try:
+            import pymysql
+            import pymysql.cursors
+        except ImportError as exc:
+            raise ImportError(
+                "Compatibility Mode com destino MySQL requer: pip install dbbridgekit[mysql]"
+            ) from exc
+
+        raw = pymysql.connect(**_parse_mysql_dsn(dsn), cursorclass=pymysql.cursors.DictCursor)
+
+        def row_factory(row):
+            return Row(list(row.keys()), list(row.values())) if row else row
+
+        return Connection(raw, source_dialect, target_dialect, row_factory=row_factory)
+
+    if target_dialect == "duckdb":
+        try:
+            import duckdb
+        except ImportError as exc:
+            raise ImportError(
+                "Compatibility Mode com destino DuckDB requer: pip install dbbridgekit[duckdb]"
+            ) from exc
+
+        raw = duckdb.connect(dsn)
+
+        # Limitacao REAL do driver duckdb-python (verificada, nao suposta): ao contrario de
+        # sqlite3.Row/psycopg dict_row/pymysql DictCursor, nao existe NENHUM row-factory nativo
+        # aqui -- fetch*() sempre devolve tupla posicional pura, sem jeito de configurar o
+        # connection/cursor pra devolver algo com `.keys()`. Por isso `row_factory` aqui e so
+        # passthrough (nunca fabrica um wrapper fingindo ter acesso por nome que o driver nao da) --
+        # codigo de aplicacao via Compatibility Mode contra DuckDB precisa usar `row[0]`/`row[1]`
+        # posicional, nunca `row["coluna"]`. Isso NAO afeta `migration/` (schema/data/validator já
+        # toleram tupla pura via `hasattr(row, "keys")`).
+        def row_factory(row):
+            return row
+
+        # Diferenca REAL de comportamento (verificada, nao suposta): duckdb-python roda em
+        # autocommit por padrao -- cada statement fora de um bloco `BEGIN` explicito e sua PROPRIA
+        # transacao implicitamente finalizada, ao contrario de sqlite3/psycopg/pymysql, que abrem
+        # uma transacao implicita de longa duracao logo apos a primeira instrucao e so a encerram
+        # num `commit()`/`rollback()` explicito. Sem isto, `Connection.rollback()` levantaria
+        # `duckdb.TransactionException: cannot rollback - no transaction is active` sempre que o
+        # statement que falhou fosse o PRIMEIRO da "transacao" (nada foi de fato aberto) -- quebraria
+        # a promessa central do Compatibility Mode de "mesmo codigo de aplicacao funciona em
+        # qualquer destino" pra qualquer app que capture uma excecao e chame `.rollback()` (padrao
+        # extremamente comum). `raw.begin()` logo apos conectar, e de novo apos cada commit/rollback
+        # (via `after_transaction_end`), reproduz o modelo dos outros 3 destinos.
+        raw.begin()
+
+        def after_transaction_end(conn):
+            conn.begin()
+
+        return Connection(
+            raw, source_dialect, target_dialect, row_factory=row_factory, after_transaction_end=after_transaction_end
+        )
+
+    if target_dialect == "snowflake":
+        try:
+            import snowflake.connector
+        except ImportError as exc:
+            raise ImportError(
+                "Compatibility Mode com destino Snowflake requer: pip install dbbridgekit[snowflake]"
+            ) from exc
+
+        raw = snowflake.connector.connect(**_parse_snowflake_dsn(dsn), login_timeout=20)
+
+        # Diferenca REAL de comportamento (verificada empiricamente contra uma conta Snowflake de
+        # verdade, nao suposta): snowflake-connector-python roda em autocommit por padrao (mesmo
+        # `.autocommit()` docstring do driver confirma: "Defaults to True") -- mesma classe de
+        # problema ja encontrada com o DuckDB, mas AINDA MAIS perigosa aqui: ao contrario do
+        # DuckDB (que levanta `TransactionException` alto e claro quando `.rollback()` nao tem
+        # nada pra desfazer), o `.rollback()` do Snowflake em autocommit NAO LEVANTA EXCECAO
+        # NENHUMA -- so vira um no-op silencioso, com o INSERT/UPDATE ja commitado permanecendo
+        # commitado. Um app que capture uma excecao e chame `.rollback()` (padrao extremamente
+        # comum) acharia que desfez a escrita, mas na verdade nao desfez nada. Corrigido chamando
+        # `raw.autocommit(False)` uma unica vez logo apos conectar -- verificado empiricamente que
+        # isso e suficiente (ao contrario do DuckDB, NAO precisa de hook `after_transaction_end`
+        # pra reabrir transacao a cada commit/rollback: `ALTER SESSION SET autocommit=false` e uma
+        # configuracao de SESSAO que persiste, entao uma nova transacao implicita comeca sozinha
+        # apos cada commit/rollback, mesmo modelo do sqlite3/psycopg/pymysql).
+        raw.autocommit(False)
+
+        # Limitacao REAL do driver (verificada): PRIMARY KEY/UNIQUE/FOREIGN KEY sao aceitos na
+        # sintaxe mas NAO enforçados pelo engine (confirmado: inserir uma PK duplicada nao levanta
+        # excecao nenhuma) -- ja documentado em docs/compatibility-matrix.md. NOT NULL É enforçado
+        # de verdade (confirmado). Ver dialects/snowflake.py::translate_error() pro mapeamento real.
+
+        # DictCursor devolve um dict de verdade (chaves em MAIUSCULA por padrao -- Snowflake
+        # normaliza identificador nao-citado pra maiusculo, mesmo comportamento do proprio SQL
+        # engine, nao um capricho do driver), envolvido no mesmo `Row` que Postgres/MySQL usam
+        # pra manter `.keys()`/indexacao por nome consistente entre destinos.
+        def cursor_factory(conn):
+            return conn.cursor(snowflake.connector.DictCursor)
+
+        def row_factory(row):
+            return Row(list(row.keys()), list(row.values())) if row else row
+
+        return Connection(
+            raw, source_dialect, target_dialect, row_factory=row_factory, cursor_factory=cursor_factory
+        )
 
     raise AssertionError("inalcançável — já validado por _SUPPORTED_TARGETS acima")

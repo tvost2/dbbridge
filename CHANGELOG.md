@@ -21,14 +21,23 @@ Formato baseado em [Keep a Changelog](https://keepachangelog.com/), versionament
 - Capabilities registry atualizado
 - 12 testes de validação: `tests/test_snowflake_eject_e2e.py`
 
+**SQL Server (infraestrutura preparada):**
+- Parser/Renderer T-SQL com suporte a CREATE TABLE/INDEX/VIEW
+- Reconhecimento de identificadores com [colchetes] e IDENTITY auto-increment
+- Placeholder style correto ('?')
+- 17 testes de infraestrutura: `tests/test_sqlserver_eject_e2e.py`
+- Promovido de PARTIAL para REWRITE_SUPPORTED
+- Falta: validação contra servidor real (LocalDB/Express)
+
 **Infraestrutura:**
-- Atualizado `dbbridge/refactor/capabilities.py`: DuckDB e Snowflake agora FULLY_SUPPORTED
+- Atualizado `dbbridge/refactor/capabilities.py`: DuckDB e Snowflake agora FULLY_SUPPORTED, SQL Server agora REWRITE_SUPPORTED
 - Fixture `duckdb_path` adicionada ao `tests/conftest.py`
 - Pytest markers registrados (`@pytest.mark.duckdb`, `@pytest.mark.snowflake`)
+- SQL Server adicionado a `_SUPPORTED_TARGETS` no Compatibility Mode
 
 **Testes:**
-- 16 novos testes (4 DuckDB + 12 Snowflake), todos passando
-- Suite total: 1542 passed, 40 skipped (vs 1526 em v0.1.0)
+- 33 novos testes E2E (4 DuckDB + 12 Snowflake + 17 SQL Server), todos passando
+- Suite total: 1559 passed, 40 skipped (vs 1526 em v0.1.0; +33 novos)
 - Cobertura mantida em 88%+
 
 ## [Unreleased]
