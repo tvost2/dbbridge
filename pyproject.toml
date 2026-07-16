@@ -3,14 +3,14 @@ requires = ["setuptools>=68", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "dbbridge"
+name = "dbbridgekit"
 version = "0.1.0"
-description = "Plataforma genérica de conversão/análise/migração entre bancos de dados via Intermediate Representation (IR) canônica — SQLite, PostgreSQL, MySQL (em progresso), SQL Server (planejado)."
+description = "Database migration automation toolkit with canonical IR, SQL dialect translation, AI-assisted planning, and safe SQL/NoSQL transition blueprints."
 readme = "README.md"
 requires-python = ">=3.9"
 license = { text = "MIT" }
 authors = [{ name = "Otavio R Santana", email = "tvostrodrigues8@gmail.com" }]
-keywords = ["sql", "sqlite", "postgresql", "mysql", "migration", "ir", "database"]
+keywords = ["sql", "nosql", "sqlite", "postgresql", "mysql", "mongodb", "migration", "ir", "database", "ai"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",
@@ -30,14 +30,36 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=7.0", "pytest-cov>=4.0", "ruff>=0.6", "build>=1.0", "twine>=5.0"]
+dev = ["pytest>=7.0", "pytest-cov>=4.0", "ruff>=0.6", "mypy>=1.10", "build>=1.0", "twine>=5.0", "moto[s3]>=5.0", "fakeredis>=2.20"]
+mongodb = ["pymongo>=4.6"]
+mysql = ["pymysql>=1.1"]
+duckdb = ["duckdb>=1.0"]
+snowflake = ["snowflake-connector-python>=3.10"]
+neo4j = ["neo4j>=5.0"]
+opensearch = ["opensearch-py>=2.4"]
+cassandra = ["cassandra-driver>=3.28"]
+client = ["httpx>=0.27"]
+s3 = ["boto3>=1.34"]
+redis = ["redis>=5.0"]
+ai-backend = ["openai>=1.0"]
+server = [
+    "fastapi>=0.115",
+    "uvicorn>=0.34",
+    "bcrypt>=4.0",
+    "pyjwt>=2.9",
+    "python-multipart>=0.0.9",
+    "httpx>=0.27",
+    "email-validator>=2.0",
+    "pyotp>=2.9",
+    "fpdf2>=2.8",
+]
 
 [project.urls]
-Homepage = "https://github.com/tvost2/dbbridge"
-Repository = "https://github.com/tvost2/dbbridge"
-Issues = "https://github.com/tvost2/dbbridge/issues"
-Documentation = "https://github.com/tvost2/dbbridge/blob/main/docs/guide.md"
-Changelog = "https://github.com/tvost2/dbbridge/blob/main/CHANGELOG.md"
+Homepage = "https://github.com/tvost2/dbbridgekit"
+Repository = "https://github.com/tvost2/dbbridgekit"
+Issues = "https://github.com/tvost2/dbbridgekit/issues"
+Documentation = "https://github.com/tvost2/dbbridgekit/blob/main/docs/guide.md"
+Changelog = "https://github.com/tvost2/dbbridgekit/blob/main/CHANGELOG.md"
 
 [project.scripts]
 dbbridge = "dbbridge.cli:main"
@@ -47,9 +69,35 @@ include = ["dbbridge*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = [
+    "integration: testes de integracao opcionais",
+    "mongodb: testes que exigem MongoDB/PyMongo",
+    "neo4j: testes que exigem Neo4j/driver oficial neo4j",
+    "opensearch: testes que exigem OpenSearch/opensearch-py",
+    "cassandra: testes que exigem Cassandra/cassandra-driver",
+    "mysql: testes que exigem MySQL/PyMySQL",
+    "duckdb: testes que exigem DuckDB/duckdb-python",
+    "snowflake: testes que exigem Snowflake/snowflake-connector-python",
+    "server: testes que exigem o extra opcional dbbridgekit[server] (FastAPI)",
+    "s3: testes que exigem o extra opcional dbbridgekit[s3] (boto3) + moto pra mock de S3",
+    "redis: testes que exigem o extra opcional dbbridgekit[redis] + fakeredis pra mock de Redis",
+]
 
 [tool.ruff]
 line-length = 120
+extend-exclude = ["new.py"]
 
 [tool.ruff.lint]
 select = ["E4", "E7", "E9", "F"]
+
+[tool.mypy]
+python_version = "3.10"
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = [
+    "dbbridge.codemod.codemod",
+    "dbbridge.compat.runtime",
+    "dbbridge.dialects.*",
+]
+ignore_errors = true
