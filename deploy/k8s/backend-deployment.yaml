@@ -1,0 +1,124 @@
+# replicas: 1 continua o padrao por cautela (nunca validado contra um cluster real). Rate limiter
+# (`utils/rate_limit.py`) e fila de jobs (`utils/jobs.py`) TEM os dois um backend Redis real
+# (configure DBBRIDGE_RATE_LIMITER_BACKEND=redis e DBBRIDGE_JOB_QUEUE_BACKEND=redis no ConfigMap
+# abaixo) -- com os dois configurados, subir replicas > 1 e seguro pela arquitetura. Ver
+# docs/deployment-guide.md.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: dbbridge-backend
+  labels:
+    app: dbbridge-backend
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: dbbridge-backend
+  template:
+    metadata:
+      labels:
+        app: dbbridge-backend
+    spec:
+      containers:
+        - name: backend
+          image: dbbridge-cloud-backend:latest
+          ports:
+            - containerPort: 8000
+          envFrom:
+            - configMapRef:
+                name: dbbridge-backend-config
+            - secretRef:
+                name: dbbridge-backend-secrets
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8000
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8000
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: dbbridge-backend-data
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: dbbridge-backend
+spec:
+  selector:
+    app: dbbridge-backend
+  ports:
+    - port: 8000
+      targetPort: 8000
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: dbbridge-backend-data
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 5Gi
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: dbbridge-backend-config
+data:
+  DBBRIDGE_SERVER_DB_DIALECT: "sqlite"
+  DBBRIDGE_SERVER_DB_DSN: "/data/dbbridge_server.db"
+  DBBRIDGE_SERVER_STORAGE_ROOT: "/data/storage"
+  DBBRIDGE_BILLING_PROVIDER: "manual"
+  DBBRIDGE_SERVER_PUBLIC_FRONTEND_URL: "https://cloud.example.com"
+  # So importa se algo falar DIRETO com o backend em outra origem -- o Ingress abaixo serve
+  # frontend/backend sob o mesmo host (same-origin), entao CORS normalmente nem entra em jogo.
+  # Vazio herda a mesma origem de DBBRIDGE_SERVER_PUBLIC_FRONTEND_URL.
+  DBBRIDGE_CORS_ORIGINS: ""
+  # E-mail opcional -- vazio mantem o canal `email` como NoopChannel (reset de senha continua
+  # funcionando, so ninguem recebe o link de verdade ate isto ser preenchido).
+  DBBRIDGE_SMTP_HOST: ""
+  DBBRIDGE_SMTP_FROM: ""
+  # Storage de exports opcional -- "local" (padrao, usa o PVC acima) ou "s3" (real ou
+  # compativel via DBBRIDGE_S3_ENDPOINT_URL, ex: MinIO/R2). Imagem precisa ser buildada com
+  # o extra `[s3]` (boto3) pra "s3" funcionar.
+  DBBRIDGE_STORAGE_BACKEND: "local"
+  DBBRIDGE_S3_BUCKET: ""
+  DBBRIDGE_S3_REGION: ""
+  DBBRIDGE_S3_ENDPOINT_URL: ""
+  # Rate limiter e fila de jobs opcionais -- "memory" (padrao, um pod so) ou "redis" (real,
+  # compartilhado entre replicas -- os dois juntos e o que torna replicas > 1 seguro pela
+  # arquitetura). Imagem precisa ser buildada com o extra `[redis]`.
+  DBBRIDGE_RATE_LIMITER_BACKEND: "memory"
+  DBBRIDGE_JOB_QUEUE_BACKEND: "memory"
+  DBBRIDGE_REDIS_URL: "redis://localhost:6379/0"
+---
+# NUNCA commitar valores reais aqui — este e so o formato esperado. Popule via
+# `kubectl create secret generic dbbridge-backend-secrets --from-literal=DBBRIDGE_SERVER_JWT_SECRET=...`
+# ou via um secret manager externo (Vault/AWS Secrets Manager/etc), nunca em texto claro no repo.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: dbbridge-backend-secrets
+type: Opaque
+stringData:
+  DBBRIDGE_SERVER_JWT_SECRET: "CHANGE-ME"
+  DBBRIDGE_ASAAS_API_KEY: ""
+  DBBRIDGE_ASAAS_WEBHOOK_TOKEN: ""
+  DBBRIDGE_SMTP_USERNAME: ""
+  DBBRIDGE_SMTP_PASSWORD: ""
+  # Deixe vazio em AWS real pra usar IAM role/credential chain padrao do boto3 em vez disto.
+  DBBRIDGE_S3_ACCESS_KEY_ID: ""
+  DBBRIDGE_S3_SECRET_ACCESS_KEY: ""
+  # Segredo de uso unico pra criar o PRIMEIRO admin via POST /v1/admin/bootstrap -- gere um novo
+  # valor (ou remova) depois do primeiro uso.
+  DBBRIDGE_ADMIN_BOOTSTRAP_TOKEN: "CHANGE-ME"

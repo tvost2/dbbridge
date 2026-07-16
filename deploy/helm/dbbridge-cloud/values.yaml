@@ -1,0 +1,61 @@
+backend:
+  image:
+    repository: dbbridge-cloud-backend
+    tag: latest
+  # replicas: 1 por cautela (nunca validado contra cluster real). Com
+  # DBBRIDGE_RATE_LIMITER_BACKEND=redis E DBBRIDGE_JOB_QUEUE_BACKEND=redis configurados abaixo,
+  # subir replicas > 1 e seguro pela arquitetura (os dois subsistemas passam a ser compartilhados).
+  replicas: 1
+  port: 8000
+  storage:
+    size: 5Gi
+  env:
+    DBBRIDGE_SERVER_DB_DIALECT: sqlite
+    DBBRIDGE_SERVER_DB_DSN: /data/dbbridge_server.db
+    DBBRIDGE_SERVER_STORAGE_ROOT: /data/storage
+    DBBRIDGE_BILLING_PROVIDER: manual
+    DBBRIDGE_SERVER_PUBLIC_FRONTEND_URL: https://cloud.example.com
+    # So importa se algo falar DIRETO com o backend em outra origem -- o Ingress normalmente serve
+    # frontend/backend sob o mesmo host (same-origin). Vazio herda a mesma origem de
+    # DBBRIDGE_SERVER_PUBLIC_FRONTEND_URL.
+    DBBRIDGE_CORS_ORIGINS: ""
+    # Vazio mantem o canal `email` como NoopChannel (reset de senha funciona, so ninguem recebe
+    # o link de verdade ate isto ser preenchido).
+    DBBRIDGE_SMTP_HOST: ""
+    DBBRIDGE_SMTP_FROM: ""
+    # "local" (padrao) ou "s3" (real ou compativel via DBBRIDGE_S3_ENDPOINT_URL, ex: MinIO/R2) --
+    # imagem precisa ser buildada com o extra `[s3]` (boto3) pra "s3" funcionar.
+    DBBRIDGE_STORAGE_BACKEND: local
+    DBBRIDGE_S3_BUCKET: ""
+    DBBRIDGE_S3_REGION: ""
+    DBBRIDGE_S3_ENDPOINT_URL: ""
+    # "memory" (padrao) ou "redis" (real, compartilhado entre replicas) -- imagem precisa ser
+    # buildada com o extra `[redis]` pra "redis" funcionar. Independentes entre si.
+    DBBRIDGE_RATE_LIMITER_BACKEND: memory
+    DBBRIDGE_JOB_QUEUE_BACKEND: memory
+    DBBRIDGE_REDIS_URL: "redis://localhost:6379/0"
+  # Nunca commitar segredo real -- sobrescreva via --set ou -f values.secrets.yaml (fora do git).
+  secrets:
+    DBBRIDGE_SERVER_JWT_SECRET: "CHANGE-ME"
+    DBBRIDGE_ASAAS_API_KEY: ""
+    DBBRIDGE_ASAAS_WEBHOOK_TOKEN: ""
+    DBBRIDGE_SMTP_USERNAME: ""
+    DBBRIDGE_SMTP_PASSWORD: ""
+    # Deixe vazio em AWS real pra usar IAM role/credential chain padrao do boto3 em vez disto.
+    DBBRIDGE_S3_ACCESS_KEY_ID: ""
+    DBBRIDGE_S3_SECRET_ACCESS_KEY: ""
+    # Segredo de uso unico pra criar o PRIMEIRO admin via POST /v1/admin/bootstrap -- gere um novo
+    # valor (ou remova) depois do primeiro uso.
+    DBBRIDGE_ADMIN_BOOTSTRAP_TOKEN: "CHANGE-ME"
+
+frontend:
+  image:
+    repository: dbbridge-cloud-frontend
+    tag: latest
+  replicas: 2
+  port: 80
+
+ingress:
+  enabled: false
+  host: cloud.example.com
+  clusterIssuer: letsencrypt-prod

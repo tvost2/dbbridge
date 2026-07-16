@@ -1,0 +1,181 @@
+version: '3.9'
+
+services:
+  # DBBridge API Server
+  dbbridge-api:
+    build:
+      context: .
+      dockerfile: Dockerfile.api
+    container_name: dbbridge-api
+    ports:
+      - "${API_PORT:-8001}:8001"
+    environment:
+      - ENVIRONMENT=${ENVIRONMENT:-production}
+      - CLAUDE_API_KEY=${CLAUDE_API_KEY}
+      - DATABASE_URL=postgresql://${DB_USER:-dbbridge}:${DB_PASS:-dbbridge}@postgres:5432/dbbridge
+      - MONGODB_URL=mongodb://mongodb:27017/dbbridge
+      - NEO4J_URL=bolt://neo4j:7687
+      - CASSANDRA_HOSTS=cassandra:9042
+    volumes:
+      - ./config:/opt/dbbridge/config
+      - ./data:/opt/dbbridge/data
+      - ./logs:/opt/dbbridge/logs
+    depends_on:
+      - postgres
+      - mongodb
+      - redis
+    restart: always
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8001/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    networks:
+      - dbbridge
+
+  # DBBridge Frontend
+  dbbridge-frontend:
+    build:
+      context: .
+      dockerfile: Dockerfile.frontend
+    container_name: dbbridge-frontend
+    ports:
+      - "${FRONTEND_PORT:-5173}:5173"
+    environment:
+      - VITE_API_URL=http://${API_HOST:-localhost}:${API_PORT:-8001}
+    volumes:
+      - ./app:/app
+    depends_on:
+      - dbbridge-api
+    restart: always
+    networks:
+      - dbbridge
+
+  # PostgreSQL (for backend state)
+  postgres:
+    image: postgres:15-alpine
+    container_name: dbbridge-postgres
+    environment:
+      - POSTGRES_USER=${DB_USER:-dbbridge}
+      - POSTGRES_PASSWORD=${DB_PASS:-dbbridge}
+      - POSTGRES_DB=dbbridge
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+    restart: always
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-dbbridge}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - dbbridge
+
+  # MongoDB (for testing/demo)
+  mongodb:
+    image: mongo:latest
+    container_name: dbbridge-mongodb
+    environment:
+      - MONGO_INITDB_DATABASE=dbbridge
+    volumes:
+      - mongodb_data:/data/db
+    ports:
+      - "27017:27017"
+    restart: always
+    healthcheck:
+      test: ["CMD", "mongosh", "--eval", "db.adminCommand('ping')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - dbbridge
+
+  # Neo4j (for testing/demo)
+  neo4j:
+    image: neo4j:latest
+    container_name: dbbridge-neo4j
+    environment:
+      - NEO4J_AUTH=neo4j/dbbridge
+      - NEO4J_PLUGINS=["apoc"]
+    volumes:
+      - neo4j_data:/data
+    ports:
+      - "7687:7687"
+      - "7474:7474"
+    restart: always
+    healthcheck:
+      test: ["CMD", "cypher-shell", "-u", "neo4j", "-p", "dbbridge", "RETURN 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - dbbridge
+
+  # Cassandra (for testing/demo)
+  cassandra:
+    image: cassandra:latest
+    container_name: dbbridge-cassandra
+    environment:
+      - CASSANDRA_CLUSTER_NAME=DBBridge
+      - CASSANDRA_LISTEN_ADDRESS=cassandra
+      - CASSANDRA_RPC_ADDRESS=0.0.0.0
+    volumes:
+      - cassandra_data:/var/lib/cassandra
+    ports:
+      - "9042:9042"
+    restart: always
+    healthcheck:
+      test: ["CMD", "cqlsh", "-e", "describe cluster"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    networks:
+      - dbbridge
+
+  # Redis (for caching/sessions)
+  redis:
+    image: redis:7-alpine
+    container_name: dbbridge-redis
+    command: redis-server --appendonly yes
+    volumes:
+      - redis_data:/data
+    ports:
+      - "6379:6379"
+    restart: always
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - dbbridge
+
+  # Nginx (reverse proxy)
+  nginx:
+    image: nginx:alpine
+    container_name: dbbridge-nginx
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./ssl:/etc/nginx/ssl:ro
+    depends_on:
+      - dbbridge-api
+      - dbbridge-frontend
+    restart: always
+    networks:
+      - dbbridge
+
+volumes:
+  postgres_data:
+  mongodb_data:
+  neo4j_data:
+  cassandra_data:
+  redis_data:
+
+networks:
+  dbbridge:
+    driver: bridge

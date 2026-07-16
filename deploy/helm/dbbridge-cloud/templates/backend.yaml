@@ -1,0 +1,77 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "dbbridge-cloud.fullname" . }}-backend
+spec:
+  replicas: {{ .Values.backend.replicas }}
+  selector:
+    matchLabels:
+      app: {{ include "dbbridge-cloud.fullname" . }}-backend
+  template:
+    metadata:
+      labels:
+        app: {{ include "dbbridge-cloud.fullname" . }}-backend
+    spec:
+      containers:
+        - name: backend
+          image: "{{ .Values.backend.image.repository }}:{{ .Values.backend.image.tag }}"
+          ports:
+            - containerPort: {{ .Values.backend.port }}
+          env:
+            {{- range $key, $value := .Values.backend.env }}
+            - name: {{ $key }}
+              value: {{ $value | quote }}
+            {{- end }}
+            {{- range $key, $value := .Values.backend.secrets }}
+            - name: {{ $key }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "dbbridge-cloud.fullname" $ }}-backend-secrets
+                  key: {{ $key }}
+            {{- end }}
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: {{ .Values.backend.port }}
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: {{ .Values.backend.port }}
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ include "dbbridge-cloud.fullname" . }}-backend-data
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "dbbridge-cloud.fullname" . }}-backend
+spec:
+  selector:
+    app: {{ include "dbbridge-cloud.fullname" . }}-backend
+  ports:
+    - port: {{ .Values.backend.port }}
+      targetPort: {{ .Values.backend.port }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "dbbridge-cloud.fullname" . }}-backend-data
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: {{ .Values.backend.storage.size }}
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ include "dbbridge-cloud.fullname" . }}-backend-secrets
+type: Opaque
+stringData:
+  {{- range $key, $value := .Values.backend.secrets }}
+  {{ $key }}: {{ $value | quote }}
+  {{- end }}

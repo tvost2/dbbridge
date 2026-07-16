@@ -1,0 +1,33 @@
+# Ingress com TLS via cert-manager (annotation padrao) — ajuste `host`/`secretName`/
+# `cert-manager.io/cluster-issuer` pro seu dominio/emissor reais antes de aplicar.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: dbbridge-cloud
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-prod
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts:
+        - cloud.example.com
+      secretName: dbbridge-cloud-tls
+  rules:
+    - host: cloud.example.com
+      http:
+        paths:
+          - path: /v1
+            pathType: Prefix
+            backend:
+              service:
+                name: dbbridge-backend
+                port:
+                  number: 8000
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: dbbridge-frontend
+                port:
+                  number: 80

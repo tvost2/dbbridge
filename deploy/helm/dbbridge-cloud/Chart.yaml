@@ -1,0 +1,6 @@
+apiVersion: v2
+name: dbbridge-cloud
+description: DBBridge Cloud — backend SaaS (FastAPI) + frontend SPA (React) do DBBridge.
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
