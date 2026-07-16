@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "dbbridgekit"
-version = "0.1.0"
+version = "0.2.0"
 description = "Database migration automation toolkit with canonical IR, SQL dialect translation, AI-assisted planning, and safe SQL/NoSQL transition blueprints."
 readme = "README.md"
 requires-python = ">=3.9"
