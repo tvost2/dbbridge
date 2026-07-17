@@ -1,11 +1,12 @@
 """Codemod genérico: localiza via `ast` (nunca regex solto no arquivo inteiro) os argumentos de
 `.execute()`/`.executemany()` e reescreve SÓ os casos sem ambiguidade — o mesmo princípio de
 PostgresModel, generalizado pra qualquer par de dialetos suportado (a diferença real é qual
-placeholder o destino espera: `?` pro SQLite/SQL Server, `%s` pro Postgres/MySQL).
+placeholder o destino espera: `?` pro SQLite, `%s` pro Postgres/MySQL).
 
 Edição é cirúrgica por span de texto-fonte (via lineno/col_offset/end_lineno/end_col_offset) — nunca
 um `ast.unparse()` do arquivo inteiro, que reformataria tudo.
 """
+
 from __future__ import annotations
 
 import ast
@@ -19,13 +20,16 @@ REVIEW_REQUIRED = "REVIEW_REQUIRED"
 APPLIED = "APPLIED"
 SKIPPED_COMPLEX = "SKIPPED_COMPLEX_EXPRESSION"
 
-_PLACEHOLDER_STYLE = {"sqlite": "?", "postgres": "%s", "mysql": "%s", "sqlserver": "?"}
+_PLACEHOLDER_STYLE = {"sqlite": "?", "postgres": "%s", "mysql": "%s"}
 
 _AMBIGUOUS_PATTERNS = [
     (re.compile(r"\bINSERT\s+OR\s+REPLACE\b", re.IGNORECASE), "INSERT OR REPLACE precisa da coluna de conflito."),
     (re.compile(r"\bsqlite_master\b", re.IGNORECASE), "sqlite_master não tem equivalente direto fora do SQLite."),
     (re.compile(r"\bPRAGMA\s+\w+", re.IGNORECASE), "PRAGMA é específico do SQLite."),
-    (re.compile(r'(=|,|\(|\|\|)\s*"[^"]*"'), "Aspas duplas podem ser string literal (SQLite) ou identificador — ambíguo sem revisão."),
+    (
+        re.compile(r'(=|,|\(|\|\|)\s*"[^"]*"'),
+        "Aspas duplas podem ser string literal (SQLite) ou identificador — ambíguo sem revisão.",
+    ),
 ]
 
 
@@ -63,13 +67,13 @@ def _quote_style(raw: str) -> tuple[str, str]:
         raw = raw[1:]
     for delim in ('"""', "'''", '"', "'"):
         if raw.startswith(delim) and raw.endswith(delim) and len(raw) >= 2 * len(delim):
-            return prefix + delim, raw[len(delim):-len(delim)]
+            return prefix + delim, raw[len(delim) : -len(delim)]
     raise ValueError(f"Não reconheci o estilo de aspas de: {raw!r}")
 
 
 def _rewrap(inner: str, original_delim: str) -> str:
     prefix = original_delim.rstrip("'\"")
-    bare_delim = original_delim[len(prefix):]
+    bare_delim = original_delim[len(prefix) :]
     if bare_delim in ('"""', "'''"):
         return prefix + bare_delim + inner + bare_delim
     quote_char = bare_delim
@@ -85,7 +89,7 @@ def _get_span_text(lines: list[str], lineno: int, col_offset: int, end_lineno: i
     if lineno == end_lineno:
         return lines[lineno - 1][col_offset:end_col_offset]
     parts = [lines[lineno - 1][col_offset:]]
-    parts.extend(lines[lineno:end_lineno - 1])
+    parts.extend(lines[lineno : end_lineno - 1])
     parts.append(lines[end_lineno - 1][:end_col_offset])
     return "".join(parts)
 
@@ -107,7 +111,7 @@ class _ExecuteArgVisitor(ast.NodeVisitor):
 
 
 def plan_file(path: Path, source: str, target: str) -> list[CodemodChange]:
-    source_text = path.read_text(encoding="utf-8")
+    source_text = path.read_text(encoding="utf-8-sig")
     lines = source_text.splitlines(keepends=True)
     tree = ast.parse(source_text, filename=str(path))
     visitor = _ExecuteArgVisitor()
@@ -116,10 +120,16 @@ def plan_file(path: Path, source: str, target: str) -> list[CodemodChange]:
     changes: list[CodemodChange] = []
 
     for arg in visitor.complex_args:
-        changes.append(CodemodChange(
-            path, getattr(arg, "lineno", 0), SKIPPED_COMPLEX,
-            "<f-string, concatenação ou expressão dinâmica>", None,
-            "Codemod só reescreve literais de string simples."))
+        changes.append(
+            CodemodChange(
+                path,
+                getattr(arg, "lineno", 0),
+                SKIPPED_COMPLEX,
+                "<f-string, concatenação ou expressão dinâmica>",
+                None,
+                "Codemod só reescreve literais de string simples.",
+            )
+        )
 
     for arg in visitor.simple_string_args:
         sql = arg.value
@@ -137,13 +147,24 @@ def plan_file(path: Path, source: str, target: str) -> list[CodemodChange]:
             delim, _inner = _quote_style(original_span)
             new_literal = _rewrap(translated, delim)
         except ValueError as e:
-            changes.append(CodemodChange(path, arg.lineno, REVIEW_REQUIRED, sql, None,
-                                          f"Não consegui re-serializar com segurança: {e}"))
+            changes.append(
+                CodemodChange(
+                    path, arg.lineno, REVIEW_REQUIRED, sql, None, f"Não consegui re-serializar com segurança: {e}"
+                )
+            )
             continue
 
-        changes.append(CodemodChange(path, arg.lineno, APPLIED, original_span, new_literal,
-                                      f"Placeholder '{_PLACEHOLDER_STYLE.get(source,'?')}' -> "
-                                      f"'{_PLACEHOLDER_STYLE.get(target,'?')}', sem ambiguidade."))
+        changes.append(
+            CodemodChange(
+                path,
+                arg.lineno,
+                APPLIED,
+                original_span,
+                new_literal,
+                f"Placeholder '{_PLACEHOLDER_STYLE.get(source, '?')}' -> "
+                f"'{_PLACEHOLDER_STYLE.get(target, '?')}', sem ambiguidade.",
+            )
+        )
 
     return changes
 
@@ -153,7 +174,7 @@ def apply_changes(path: Path, changes: list[CodemodChange], backup_dir: Path) ->
     if not applied:
         return True
 
-    source_text = path.read_text(encoding="utf-8")
+    source_text = path.read_text(encoding="utf-8-sig")
     lines = source_text.splitlines(keepends=True)
 
     tree = ast.parse(source_text, filename=str(path))
@@ -170,11 +191,11 @@ def apply_changes(path: Path, changes: list[CodemodChange], backup_dir: Path) ->
             continue
         if arg.lineno == arg.end_lineno:
             line = lines[arg.lineno - 1]
-            lines[arg.lineno - 1] = line[:arg.col_offset] + change.after + line[arg.end_col_offset:]
+            lines[arg.lineno - 1] = line[: arg.col_offset] + change.after + line[arg.end_col_offset :]
         else:
-            first = lines[arg.lineno - 1][:arg.col_offset]
-            last = lines[arg.end_lineno - 1][arg.end_col_offset:]
-            lines[arg.lineno - 1:arg.end_lineno] = [first + change.after + last]
+            first = lines[arg.lineno - 1][: arg.col_offset]
+            last = lines[arg.end_lineno - 1][arg.end_col_offset :]
+            lines[arg.lineno - 1 : arg.end_lineno] = [first + change.after + last]
 
     new_source = "".join(lines)
 

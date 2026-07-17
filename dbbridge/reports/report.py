@@ -3,6 +3,7 @@ da CLI. Formato comum (texto/JSON) pra qualquer um dos resultados do pacote (Sca
 SchemaMigrationResult, DataMigrationResult, ValidationReport), sem cada comando reinventar a própria
 formatação de saída.
 """
+
 from __future__ import annotations
 
 import json
@@ -28,11 +29,15 @@ def render_report(title: str, payload, fmt: str = "text") -> str:
     data = payload.to_dict() if hasattr(payload, "to_dict") else _to_jsonable(payload)
 
     if fmt == "json":
-        return json.dumps({
-            "title": title,
-            "generated_at": datetime.now(timezone.utc).isoformat(),
-            "data": data,
-        }, indent=2, ensure_ascii=False)
+        return json.dumps(
+            {
+                "title": title,
+                "generated_at": datetime.now(timezone.utc).isoformat(),
+                "data": data,
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
 
     lines = [f"=== {title} ===", f"Gerado em: {datetime.now(timezone.utc).isoformat()}", ""]
     lines.append(_dict_to_text(data))

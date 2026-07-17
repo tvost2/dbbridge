@@ -1,4 +1,5 @@
 """Testes puros da IR — dataclasses simples, sem parser/renderer envolvido."""
+
 from dbbridge.core.ir import Column, ForeignKey, Schema, Table
 from dbbridge.core.types import CanonicalType
 
@@ -17,10 +18,13 @@ def test_table_column_lookup():
 
 
 def test_table_primary_key_columns():
-    t = Table(name="t", columns=[
-        Column("id", CanonicalType.INTEGER, primary_key=True),
-        Column("name", CanonicalType.TEXT),
-    ])
+    t = Table(
+        name="t",
+        columns=[
+            Column("id", CanonicalType.INTEGER, primary_key=True),
+            Column("name", CanonicalType.TEXT),
+        ],
+    )
     assert t.primary_key_columns == ["id"]
 
 

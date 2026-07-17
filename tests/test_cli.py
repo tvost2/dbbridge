@@ -1,8 +1,11 @@
 """Smoke tests da CLI — subcomandos que não tocam banco (scan/report/patch/apply/rollback/doctor/
 dialects) rodam sem Postgres; migrate-data/validate ficam cobertos pelos testes de integração dos
 módulos correspondentes (test_migration.py), já que testar via CLI exigiria repetir o mesmo setup."""
+
 import json
 import textwrap
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
 
@@ -10,10 +13,13 @@ from dbbridge.cli import main
 
 
 def _make_project(tmp_path):
-    (tmp_path / "app.py").write_text(textwrap.dedent("""
+    (tmp_path / "app.py").write_text(
+        textwrap.dedent("""
         def f(c, id):
             c.execute('SELECT * FROM users WHERE id=?', (id,))
-    """), encoding="utf-8")
+    """),
+        encoding="utf-8",
+    )
     return tmp_path
 
 
@@ -54,6 +60,228 @@ def test_translate_command_writes_to_file(tmp_path):
     out_file = tmp_path / "out.sql"
     main(["translate", "--from", "sqlite", "--to", "postgres", str(sql_file), "--out", str(out_file)])
     assert "IDENTITY" in out_file.read_text(encoding="utf-8")
+
+
+def test_plan_command_relational_json(tmp_path, capsys):
+    sql_file = tmp_path / "schema.sql"
+    sql_file.write_text("CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT)", encoding="utf-8")
+    main(["plan", "--from", "sqlite", "--to", "mysql", str(sql_file), "--json"])
+    parsed = json.loads(capsys.readouterr().out)
+    assert parsed["data"]["can_auto_apply"] is True
+    assert parsed["data"]["target_model"] == "relational"
+
+
+def test_targets_command_json(capsys):
+    main(["targets", "--json"])
+    parsed = json.loads(capsys.readouterr().out)
+
+    names = {target["name"]: target for target in parsed["data"]["targets"]}
+    assert names["postgres"]["production_ready"] is True
+    assert names["mongodb"]["status"] == "simulation_ready"
+    assert set(names) == {"sqlite", "postgres", "mysql", "mongodb"}
+
+
+def test_billing_plan_command_json(capsys):
+    main(["billing-plan", "--json"])
+    parsed = json.loads(capsys.readouterr().out)
+
+    assert parsed["data"]["product"] == "DBBridgeKit Auto"
+    assert parsed["data"]["quality_evidence"]["pytest_passed"] == 314
+    assert parsed["data"]["tiers"][0]["name"] == "Developer"
+
+
+def test_plan_command_accepts_utf8_bom(tmp_path, capsys):
+    sql_file = tmp_path / "schema.sql"
+    sql_file.write_text("CREATE TABLE t(id INTEGER PRIMARY KEY)", encoding="utf-8-sig")
+    main(["plan", "--from", "sqlite", "--to", "mysql", str(sql_file), "--json"])
+    parsed = json.loads(capsys.readouterr().out)
+    assert parsed["data"]["can_auto_apply"] is True
+
+
+def test_plan_command_document_text(tmp_path, capsys):
+    sql_file = tmp_path / "schema.sql"
+    sql_file.write_text(
+        "CREATE TABLE sites(id INTEGER PRIMARY KEY); "
+        "CREATE TABLE users(id INTEGER PRIMARY KEY, site_id INTEGER, FOREIGN KEY(site_id) REFERENCES sites(id))",
+        encoding="utf-8",
+    )
+    main(["plan", "--from", "sqlite", "--to", "mongodb", "--target-model", "document", str(sql_file)])
+    out = capsys.readouterr().out
+    assert "review_required" in out
+    assert "Foreign key" in out
+
+
+def test_plan_command_infers_document_target(tmp_path, capsys):
+    sql_file = tmp_path / "schema.sql"
+    sql_file.write_text("CREATE TABLE t(id INTEGER PRIMARY KEY)", encoding="utf-8")
+    main(["plan", "--from", "sqlite", "--to", "mongodb", str(sql_file), "--json"])
+    parsed = json.loads(capsys.readouterr().out)
+    assert parsed["data"]["target_model"] == "document"
+
+
+def test_plan_command_ai_output_and_advise_command(tmp_path, capsys, monkeypatch):
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            raw = json.dumps(
+                {
+                    "summary": "ok",
+                    "ready": False,
+                    "confidence": 0.8,
+                    "decisions": [],
+                    "actions": ["review"],
+                    "semantic_losses": [],
+                    "risks": [],
+                    "unsupported_operations": [],
+                    "code_changes": [],
+                    "requires_human_review": True,
+                }
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def log_message(self, *args):
+            return
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        sql_file = tmp_path / "schema.sql"
+        out_file = tmp_path / "migration-plan.json"
+        advised_file = tmp_path / "advised.json"
+        sql_file.write_text("CREATE TABLE t(id INTEGER PRIMARY KEY)", encoding="utf-8")
+        endpoint = f"http://127.0.0.1:{server.server_port}/advise"
+        main(
+            [
+                "plan",
+                "--from",
+                "sqlite",
+                "--to",
+                "postgres",
+                str(sql_file),
+                "--ai",
+                "--ai-endpoint",
+                endpoint,
+                "--client-token",
+                "t",
+                "--output",
+                str(out_file),
+            ]
+        )
+        assert out_file.exists()
+        saved = json.loads(out_file.read_text(encoding="utf-8"))
+        assert "final_migration_plan" in saved["data"]
+
+        main(
+            [
+                "advise",
+                "--plan",
+                str(out_file),
+                "--ai-endpoint",
+                endpoint,
+                "--client-token",
+                "t",
+                "--output",
+                str(advised_file),
+            ]
+        )
+        assert advised_file.exists()
+    finally:
+        server.shutdown()
+        thread.join(timeout=2)
+
+
+def test_simulate_command_mongodb_memory(tmp_path, capsys):
+    sql_file = tmp_path / "schema.sql"
+    plan_file = tmp_path / "plan.json"
+    sql_file.write_text("CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT)", encoding="utf-8")
+    main(["plan", "--from", "sqlite", "--to", "mongodb", str(sql_file), "--output", str(plan_file)])
+    main(
+        [
+            "simulate",
+            "--from",
+            "sqlite",
+            "--to",
+            "mongodb",
+            "--plan",
+            str(plan_file),
+            "--target-uri",
+            "memory://",
+            "--temporary-database",
+            "dbbridge_simulation",
+            "--json",
+        ]
+    )
+    parsed = json.loads(capsys.readouterr().out)
+    assert parsed["data"]["validation"]["ready_for_production"] is False
+
+
+def test_execute_plan_command_dry_run_json(tmp_path, capsys):
+    sql_file = tmp_path / "schema.sql"
+    sql_file.write_text("CREATE TABLE t(id INTEGER PRIMARY KEY)", encoding="utf-8")
+    main(["execute-plan", "--from", "sqlite", "--to", "sqlite", str(sql_file), "--json"])
+    parsed = json.loads(capsys.readouterr().out)
+    assert parsed["data"]["dry_run"] is True
+    assert parsed["data"]["applied"] is False
+    assert parsed["data"]["ok"] is True
+
+
+def test_execute_plan_command_requires_dsn_to_apply(tmp_path):
+    sql_file = tmp_path / "schema.sql"
+    sql_file.write_text("CREATE TABLE t(id INTEGER PRIMARY KEY)", encoding="utf-8")
+    with pytest.raises(SystemExit):
+        main(["execute-plan", "--from", "sqlite", "--to", "sqlite", str(sql_file), "--apply-schema"])
+
+
+def test_auto_command_dry_run_json(tmp_path, capsys):
+    sql_file = tmp_path / "schema.sql"
+    sql_file.write_text("CREATE TABLE t(id INTEGER PRIMARY KEY)", encoding="utf-8")
+    main(["auto", "--from", "sqlite", "--to", "sqlite", str(sql_file), "--json"])
+    parsed = json.loads(capsys.readouterr().out)
+    assert parsed["data"]["ok"] is True
+    assert parsed["data"]["execution"]["dry_run"] is True
+
+
+def test_auto_command_applies_schema_to_sqlite(tmp_path, capsys):
+    sql_file = tmp_path / "schema.sql"
+    target = tmp_path / "target.db"
+    sql_file.write_text("CREATE TABLE t(id INTEGER PRIMARY KEY)", encoding="utf-8")
+    main(["auto", "--from", "sqlite", "--to", "sqlite", str(sql_file), "--target-dsn", str(target), "--json"])
+    parsed = json.loads(capsys.readouterr().out)
+    assert parsed["data"]["ok"] is True
+    assert parsed["data"]["applied"] is True
+
+
+def test_auto_command_authorizes_code_adaptation(tmp_path, capsys):
+    sql_file = tmp_path / "schema.sql"
+    project = tmp_path / "project"
+    project.mkdir()
+    app = project / "app.py"
+    sql_file.write_text("CREATE TABLE t(id INTEGER PRIMARY KEY)", encoding="utf-8")
+    app.write_text("def f(c, id):\n    c.execute('SELECT * FROM t WHERE id=?', (id,))\n", encoding="utf-8")
+
+    main(
+        [
+            "auto",
+            "--from",
+            "sqlite",
+            "--to",
+            "postgres",
+            str(sql_file),
+            "--code-path",
+            str(project),
+            "--authorize-code",
+            "--json",
+        ]
+    )
+    parsed = json.loads(capsys.readouterr().out)
+    assert parsed["data"]["code_changes_applied"] == 1
+    assert "id=%s" in app.read_text(encoding="utf-8")
 
 
 def test_patch_command_does_not_write(tmp_path, capsys):
@@ -105,7 +333,7 @@ def test_no_command_requires_subcommand():
 
 def test_scan_rejects_unknown_dialect():
     with pytest.raises(SystemExit):
-        main(["scan", "--from", "oracle", "--to", "postgres", "."])
+        main(["scan", "--from", "informix", "--to", "postgres", "."])
 
 
 def test_report_command_to_stdout(tmp_path, capsys):
@@ -126,6 +354,7 @@ def test_translate_command_prints_review_required_to_stderr(tmp_path, capsys):
 
 def test_migrate_data_command(tmp_path, capsys, pg_raw_conn, pg_dsn):
     import sqlite3
+
     sqlite_path = str(tmp_path / "src.db")
     src = sqlite3.connect(sqlite_path)
     src.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, n INTEGER)")
@@ -136,14 +365,28 @@ def test_migrate_data_command(tmp_path, capsys, pg_raw_conn, pg_dsn):
     pg_raw_conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, n INTEGER)")
     pg_raw_conn.commit()
 
-    main(["migrate-data", "--from", "sqlite", "--to", "postgres",
-          "--source-dsn", sqlite_path, "--target-dsn", pg_dsn, "--tables", "t"])
+    main(
+        [
+            "migrate-data",
+            "--from",
+            "sqlite",
+            "--to",
+            "postgres",
+            "--source-dsn",
+            sqlite_path,
+            "--target-dsn",
+            pg_dsn,
+            "--tables",
+            "t",
+        ]
+    )
     out = capsys.readouterr().out
     assert "rows_copied" in out or "total_rows" in out
 
 
 def test_validate_command_exits_nonzero_on_mismatch(tmp_path, pg_raw_conn, pg_dsn):
     import sqlite3
+
     sqlite_path = str(tmp_path / "src.db")
     src = sqlite3.connect(sqlite_path)
     src.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, n INTEGER)")
@@ -156,8 +399,21 @@ def test_validate_command_exits_nonzero_on_mismatch(tmp_path, pg_raw_conn, pg_ds
     pg_raw_conn.commit()  # destino fica vazio de propósito -> mismatch
 
     with pytest.raises(SystemExit):
-        main(["validate", "--from", "sqlite", "--to", "postgres",
-              "--source-dsn", sqlite_path, "--target-dsn", pg_dsn, "--tables", "t"])
+        main(
+            [
+                "validate",
+                "--from",
+                "sqlite",
+                "--to",
+                "postgres",
+                "--source-dsn",
+                sqlite_path,
+                "--target-dsn",
+                pg_dsn,
+                "--tables",
+                "t",
+            ]
+        )
 
 
 def test_patch_and_apply_skip_venv_and_backup_dirs(tmp_path, capsys):
@@ -181,6 +437,7 @@ def test_patch_and_apply_skip_venv_and_backup_dirs(tmp_path, capsys):
 
 def test_migrate_data_command_exits_nonzero_on_count_mismatch(tmp_path, pg_raw_conn, pg_dsn):
     import sqlite3
+
     sqlite_path = str(tmp_path / "src.db")
     src = sqlite3.connect(sqlite_path)
     src.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, n INTEGER)")
@@ -196,8 +453,21 @@ def test_migrate_data_command_exits_nonzero_on_count_mismatch(tmp_path, pg_raw_c
     pg_raw_conn.commit()
 
     with pytest.raises(SystemExit):
-        main(["migrate-data", "--from", "sqlite", "--to", "postgres",
-              "--source-dsn", sqlite_path, "--target-dsn", pg_dsn, "--tables", "t"])
+        main(
+            [
+                "migrate-data",
+                "--from",
+                "sqlite",
+                "--to",
+                "postgres",
+                "--source-dsn",
+                sqlite_path,
+                "--target-dsn",
+                pg_dsn,
+                "--tables",
+                "t",
+            ]
+        )
 
 
 def test_dialects_command_lists_renderers_too(capsys):
@@ -209,6 +479,7 @@ def test_dialects_command_lists_renderers_too(capsys):
 def test_doctor_reports_psycopg_missing(capsys):
     import sys
     from unittest.mock import patch
+
     with patch.dict(sys.modules, {"psycopg": None}):
         main(["doctor"])
     out = capsys.readouterr().out

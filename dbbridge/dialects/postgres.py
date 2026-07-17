@@ -4,6 +4,7 @@ Mesmo escopo documentado em dialects/sqlite.py — subconjunto realista de DDL, 
 completa. Reaproveita o parser de tabela genérico (core/sql_lex.py) mudando só o mapeamento de
 tipos e o reconhecimento de `GENERATED ... AS IDENTITY`/`SERIAL` como autoincrement.
 """
+
 from __future__ import annotations
 
 import re
@@ -24,20 +25,35 @@ from ..core.sql_lex import split_statements, split_top_level_commas, strip_outer
 from ..core.types import Ambiguity, CanonicalType
 
 _POSTGRES_TYPE_MAP = {
-    "INTEGER": CanonicalType.INTEGER, "INT": CanonicalType.INTEGER, "INT4": CanonicalType.INTEGER,
+    "INTEGER": CanonicalType.INTEGER,
+    "INT": CanonicalType.INTEGER,
+    "INT4": CanonicalType.INTEGER,
     "SERIAL": CanonicalType.INTEGER,  # auto_increment=True tratado à parte
-    "SMALLINT": CanonicalType.SMALLINT, "INT2": CanonicalType.SMALLINT, "SMALLSERIAL": CanonicalType.SMALLINT,
-    "BIGINT": CanonicalType.BIGINT, "INT8": CanonicalType.BIGINT, "BIGSERIAL": CanonicalType.BIGINT,
-    "REAL": CanonicalType.FLOAT, "FLOAT4": CanonicalType.FLOAT, "DOUBLE PRECISION": CanonicalType.FLOAT, "FLOAT8": CanonicalType.FLOAT,
-    "NUMERIC": CanonicalType.NUMERIC, "DECIMAL": CanonicalType.NUMERIC,
-    "BOOLEAN": CanonicalType.BOOLEAN, "BOOL": CanonicalType.BOOLEAN,
+    "SMALLINT": CanonicalType.SMALLINT,
+    "INT2": CanonicalType.SMALLINT,
+    "SMALLSERIAL": CanonicalType.SMALLINT,
+    "BIGINT": CanonicalType.BIGINT,
+    "INT8": CanonicalType.BIGINT,
+    "BIGSERIAL": CanonicalType.BIGINT,
+    "REAL": CanonicalType.FLOAT,
+    "FLOAT4": CanonicalType.FLOAT,
+    "DOUBLE PRECISION": CanonicalType.FLOAT,
+    "FLOAT8": CanonicalType.FLOAT,
+    "NUMERIC": CanonicalType.NUMERIC,
+    "DECIMAL": CanonicalType.NUMERIC,
+    "BOOLEAN": CanonicalType.BOOLEAN,
+    "BOOL": CanonicalType.BOOLEAN,
     "TEXT": CanonicalType.TEXT,
-    "VARCHAR": CanonicalType.VARCHAR, "CHARACTER VARYING": CanonicalType.VARCHAR, "CHAR": CanonicalType.VARCHAR,
+    "VARCHAR": CanonicalType.VARCHAR,
+    "CHARACTER VARYING": CanonicalType.VARCHAR,
+    "CHAR": CanonicalType.VARCHAR,
     "DATE": CanonicalType.DATE,
     "TIME": CanonicalType.TIME,
     "TIMESTAMP": CanonicalType.DATETIME,
-    "TIMESTAMPTZ": CanonicalType.TIMESTAMP_TZ, "TIMESTAMP WITH TIME ZONE": CanonicalType.TIMESTAMP_TZ,
-    "JSON": CanonicalType.JSON, "JSONB": CanonicalType.JSON,
+    "TIMESTAMPTZ": CanonicalType.TIMESTAMP_TZ,
+    "TIMESTAMP WITH TIME ZONE": CanonicalType.TIMESTAMP_TZ,
+    "JSON": CanonicalType.JSON,
+    "JSONB": CanonicalType.JSON,
     "UUID": CanonicalType.UUID,
     "BYTEA": CanonicalType.BINARY,
 }
@@ -77,19 +93,34 @@ def _parse_column(item: str) -> tuple[Column | None, list[ParseFinding]]:
         type_str = multi_word_type
         # recupera o texto original (preserva caixa) removendo o prefixo do tipo já identificado
         original_combined = f"{tokens[1]} {tokens[2] if len(tokens) > 2 else ''}"
-        rest = original_combined[len(multi_word_type):].strip()
+        remainder = original_combined[len(multi_word_type) :]
+        # Um comprimento pode vir GRUDADO na última palavra do tipo (ex: "CHARACTER VARYING(255)" —
+        # a forma exata que `pg_dump`/`\d` imprimem pra toda coluna VARCHAR(n)) — precisa recolar em
+        # `type_str` ANTES do match abaixo, senão o grupo de argumentos fica perdido dentro de
+        # `rest` e nunca chega no regex (bug real: sem isto, "character varying(255)" perdia o
+        # tamanho silenciosamente e virava VARCHAR sem length, sem finding nenhum).
+        args_m = re.match(r"^(\([^)]*\))", remainder)
+        if args_m:
+            type_str += args_m.group(1)
+            rest = remainder[args_m.end() :].strip()
+        else:
+            rest = remainder.strip()
 
     base_match = _TYPE_WITH_ARGS_RE.match(type_str.strip())
     if not base_match:
         canonical, length, precision, scale, auto_increment = CanonicalType.TEXT, None, None, None, False
-        findings.append(ParseFinding(Ambiguity.UNSUPPORTED_TYPE, type_str, f"Tipo '{type_str}' não reconhecido — assumido TEXT."))
+        findings.append(
+            ParseFinding(Ambiguity.UNSUPPORTED_TYPE, type_str, f"Tipo '{type_str}' não reconhecido — assumido TEXT.")
+        )
     else:
         base = base_match.group(1).strip().upper()
         canonical = _POSTGRES_TYPE_MAP.get(base)
         auto_increment = base in _SERIAL_TYPES
         if canonical is None:
             canonical = CanonicalType.TEXT
-            findings.append(ParseFinding(Ambiguity.UNSUPPORTED_TYPE, type_str, f"Tipo '{base}' não mapeado — assumido TEXT."))
+            findings.append(
+                ParseFinding(Ambiguity.UNSUPPORTED_TYPE, type_str, f"Tipo '{base}' não mapeado — assumido TEXT.")
+            )
         length = int(base_match.group(2)) if (canonical == CanonicalType.VARCHAR and base_match.group(2)) else None
         precision = int(base_match.group(2)) if (canonical == CanonicalType.NUMERIC and base_match.group(2)) else None
         scale = int(base_match.group(3)) if (canonical == CanonicalType.NUMERIC and base_match.group(3)) else None
@@ -99,7 +130,10 @@ def _parse_column(item: str) -> tuple[Column | None, list[ParseFinding]]:
     primary_key = "PRIMARY KEY" in upper_rest
     if _IDENTITY_RE.search(rest):
         auto_increment = True
-    unique = bool(re.search(r"\bUNIQUE\b", upper_rest)) and "PRIMARY KEY" not in upper_rest[:upper_rest.find("UNIQUE") if "UNIQUE" in upper_rest else 0]
+    unique = (
+        bool(re.search(r"\bUNIQUE\b", upper_rest))
+        and "PRIMARY KEY" not in upper_rest[: upper_rest.find("UNIQUE") if "UNIQUE" in upper_rest else 0]
+    )
 
     default = None
     if not _IDENTITY_RE.search(rest):
@@ -112,13 +146,24 @@ def _parse_column(item: str) -> tuple[Column | None, list[ParseFinding]]:
         if default_m:
             default = default_m.group(1)
 
-    col = Column(name=name, type=canonical, nullable=nullable, primary_key=primary_key,
-                 auto_increment=auto_increment, unique=unique, default=default,
-                 length=length, precision=precision, scale=scale)
+    col = Column(
+        name=name,
+        type=canonical,
+        nullable=nullable,
+        primary_key=primary_key,
+        auto_increment=auto_increment,
+        unique=unique,
+        default=default,
+        length=length,
+        precision=precision,
+        scale=scale,
+    )
     return col, findings
 
 
-def _parse_table_body(body: str) -> tuple[list[Column], list[ForeignKey], list[UniqueConstraint], list[CheckConstraint], list[ParseFinding]]:
+def _parse_table_body(
+    body: str,
+) -> tuple[list[Column], list[ForeignKey], list[UniqueConstraint], list[CheckConstraint], list[ParseFinding]]:
     columns: list[Column] = []
     fks: list[ForeignKey] = []
     uniques: list[UniqueConstraint] = []
@@ -129,7 +174,7 @@ def _parse_table_body(body: str) -> tuple[list[Column], list[ForeignKey], list[U
         stripped = item.strip()
         upper = stripped.upper()
         if upper.startswith("PRIMARY KEY"):
-            cols_txt = strip_outer_parens(stripped[len("PRIMARY KEY"):].strip())
+            cols_txt = strip_outer_parens(stripped[len("PRIMARY KEY") :].strip())
             col_names = [c.strip(' "') for c in cols_txt.split(",")]
             for cname in col_names:
                 col = next((c for c in columns if c.name == cname), None)
@@ -141,22 +186,33 @@ def _parse_table_body(body: str) -> tuple[list[Column], list[ForeignKey], list[U
             # greedy demais (bug real: "CASCADE ON UPDATE ..." virava on_delete="CASCADE ON" porque o
             # 2º grupo opcional casava a palavra "ON" antes do literal "ON UPDATE" ter chance de bater).
             _FK_ACTION = r"CASCADE|RESTRICT|NO\s+ACTION|SET\s+NULL|SET\s+DEFAULT"
-            m = re.match(r'FOREIGN\s+KEY\s*\(([^)]*)\)\s*REFERENCES\s+"?(\w+)"?\s*\(([^)]*)\)'
-                          rf'(?:\s+ON\s+DELETE\s+({_FK_ACTION}))?(?:\s+ON\s+UPDATE\s+({_FK_ACTION}))?',
-                          stripped, re.IGNORECASE)
+            m = re.match(
+                r'FOREIGN\s+KEY\s*\(([^)]*)\)\s*REFERENCES\s+"?(\w+)"?\s*\(([^)]*)\)'
+                rf"(?:\s+ON\s+DELETE\s+({_FK_ACTION}))?(?:\s+ON\s+UPDATE\s+({_FK_ACTION}))?",
+                stripped,
+                re.IGNORECASE,
+            )
             if m:
                 cols = [c.strip(' "') for c in m.group(1).split(",")]
                 ref_cols = [c.strip(' "') for c in m.group(3).split(",")]
-                fks.append(ForeignKey(name=None, columns=cols, ref_table=m.group(2),
-                                       ref_columns=ref_cols, on_delete=m.group(4), on_update=m.group(5)))
+                fks.append(
+                    ForeignKey(
+                        name=None,
+                        columns=cols,
+                        ref_table=m.group(2),
+                        ref_columns=ref_cols,
+                        on_delete=m.group(4),
+                        on_update=m.group(5),
+                    )
+                )
             else:
                 findings.append(ParseFinding(Ambiguity.UNRECOGNIZED_DDL, stripped, "FOREIGN KEY não reconhecida."))
         elif upper.startswith("UNIQUE"):
-            cols_txt = strip_outer_parens(stripped[len("UNIQUE"):].strip())
+            cols_txt = strip_outer_parens(stripped[len("UNIQUE") :].strip())
             col_names = [c.strip(' "') for c in cols_txt.split(",")]
             uniques.append(UniqueConstraint(name=None, columns=col_names))
         elif upper.startswith("CHECK"):
-            expr = strip_outer_parens(stripped[len("CHECK"):].strip())
+            expr = strip_outer_parens(stripped[len("CHECK") :].strip())
             checks.append(CheckConstraint(name=None, expression=expr))
         else:
             col, col_findings = _parse_column(stripped)
@@ -180,9 +236,15 @@ class PostgresParser(DialectParser):
                 table_name = m.group(2)
                 columns, fks, uniques, checks, body_findings = _parse_table_body(m.group(3))
                 findings.extend(body_findings)
-                schema.tables.append(Table(
-                    name=table_name, columns=columns, foreign_keys=fks,
-                    unique_constraints=uniques, check_constraints=checks))
+                schema.tables.append(
+                    Table(
+                        name=table_name,
+                        columns=columns,
+                        foreign_keys=fks,
+                        unique_constraints=uniques,
+                        check_constraints=checks,
+                    )
+                )
                 continue
 
             m = _CREATE_INDEX_RE.match(stmt)
@@ -193,8 +255,13 @@ class PostgresParser(DialectParser):
                 if table:
                     table.indexes.append(Index(name=idx_name, columns=cols, unique=bool(is_unique)))
                 else:
-                    findings.append(ParseFinding(Ambiguity.UNRECOGNIZED_DDL, stmt,
-                                                  f"Índice '{idx_name}' referencia tabela '{table_name}' não vista ainda."))
+                    findings.append(
+                        ParseFinding(
+                            Ambiguity.UNRECOGNIZED_DDL,
+                            stmt,
+                            f"Índice '{idx_name}' referencia tabela '{table_name}' não vista ainda.",
+                        )
+                    )
                 continue
 
             m = _CREATE_VIEW_RE.match(stmt)
@@ -203,22 +270,38 @@ class PostgresParser(DialectParser):
                 continue
 
             if re.match(r"^\s*CREATE\s+(OR\s+REPLACE\s+)?(TRIGGER|FUNCTION)", stmt, re.IGNORECASE):
-                findings.append(ParseFinding(Ambiguity.UNSUPPORTED_EXPRESSION, stmt,
-                                              "Trigger/função procedural é específica do dialeto — "
-                                              "não convertida automaticamente."))
+                findings.append(
+                    ParseFinding(
+                        Ambiguity.UNSUPPORTED_EXPRESSION,
+                        stmt,
+                        "Trigger/função procedural é específica do dialeto — não convertida automaticamente.",
+                    )
+                )
                 continue
 
-            findings.append(ParseFinding(Ambiguity.UNRECOGNIZED_DDL, stmt, "Statement não reconhecido pelo parser Postgres."))
+            findings.append(
+                ParseFinding(Ambiguity.UNRECOGNIZED_DDL, stmt, "Statement não reconhecido pelo parser Postgres.")
+            )
 
         return ParseResult(schema=schema, findings=findings)
 
 
 _CANONICAL_TO_POSTGRES = {
-    CanonicalType.INTEGER: "INTEGER", CanonicalType.SMALLINT: "SMALLINT", CanonicalType.BIGINT: "BIGINT",
-    CanonicalType.FLOAT: "DOUBLE PRECISION", CanonicalType.NUMERIC: "NUMERIC", CanonicalType.BOOLEAN: "BOOLEAN",
-    CanonicalType.TEXT: "TEXT", CanonicalType.VARCHAR: "VARCHAR", CanonicalType.DATE: "DATE",
-    CanonicalType.TIME: "TIME", CanonicalType.DATETIME: "TIMESTAMP", CanonicalType.TIMESTAMP_TZ: "TIMESTAMPTZ",
-    CanonicalType.JSON: "JSONB", CanonicalType.UUID: "UUID", CanonicalType.BINARY: "BYTEA",
+    CanonicalType.INTEGER: "INTEGER",
+    CanonicalType.SMALLINT: "SMALLINT",
+    CanonicalType.BIGINT: "BIGINT",
+    CanonicalType.FLOAT: "DOUBLE PRECISION",
+    CanonicalType.NUMERIC: "NUMERIC",
+    CanonicalType.BOOLEAN: "BOOLEAN",
+    CanonicalType.TEXT: "TEXT",
+    CanonicalType.VARCHAR: "VARCHAR",
+    CanonicalType.DATE: "DATE",
+    CanonicalType.TIME: "TIME",
+    CanonicalType.DATETIME: "TIMESTAMP",
+    CanonicalType.TIMESTAMP_TZ: "TIMESTAMPTZ",
+    CanonicalType.JSON: "JSONB",
+    CanonicalType.UUID: "UUID",
+    CanonicalType.BINARY: "BYTEA",
     CanonicalType.ENUM: "TEXT",
 }
 
@@ -227,8 +310,11 @@ def _render_column(col: Column) -> str:
     if col.primary_key and col.auto_increment:
         # Ver docstring do módulo/README: IDENTITY é a forma moderna recomendada (SERIAL é legado,
         # mantido só implicitamente compatível — nunca emitido pelo renderer).
-        type_sql = "INTEGER GENERATED BY DEFAULT AS IDENTITY" if col.type != CanonicalType.BIGINT else \
-                   "BIGINT GENERATED BY DEFAULT AS IDENTITY"
+        type_sql = (
+            "INTEGER GENERATED BY DEFAULT AS IDENTITY"
+            if col.type != CanonicalType.BIGINT
+            else "BIGINT GENERATED BY DEFAULT AS IDENTITY"
+        )
     elif col.type == CanonicalType.VARCHAR and col.length:
         type_sql = f"VARCHAR({col.length})"
     elif col.type == CanonicalType.NUMERIC and col.precision:
@@ -282,11 +368,72 @@ class PostgresRenderer(DialectRenderer):
             statements.append(f"CREATE OR REPLACE VIEW {view.name} AS {view.query}")
 
         for trigger in schema.triggers:
-            findings.append(RenderFinding(Ambiguity.UNSUPPORTED_EXPRESSION, trigger.name,
-                                           "Trigger não renderizado — corpo procedural é específico do dialeto de origem."))
+            findings.append(
+                RenderFinding(
+                    Ambiguity.UNSUPPORTED_EXPRESSION,
+                    trigger.name,
+                    "Trigger não renderizado — corpo procedural é específico do dialeto de origem.",
+                )
+            )
 
         return RenderResult(sql=";\n\n".join(statements) + (";" if statements else ""), findings=findings)
 
 
 register_parser("postgres", PostgresParser())
 register_renderer("postgres", PostgresRenderer())
+
+
+def translate_error(exc: Exception):
+    """`psycopg.errors` já tem uma classe por SQLSTATE — `isinstance()` contra essas classes é
+    confiável (diferente de sqlite/mysql, não precisa sniff de texto de mensagem). `psycopg` é
+    dependência obrigatória do pacote (não opcional como pymysql/pymongo), então o import não
+    precisa de guard de ImportError — mas continua tardio (só quando um erro de verdade acontece),
+    igual ao resto do Compatibility Mode."""
+    import psycopg
+    import psycopg.errors as pge
+
+    from ..core.errors import (
+        CheckViolationError,
+        DatabaseConnectionError,
+        DataError,
+        DeadlockError,
+        ForeignKeyViolationError,
+        IntegrityViolationError,
+        NotNullViolationError,
+        NotSupportedError,
+        ProgrammingError,
+        QueryTimeoutError,
+        UniqueViolationError,
+        UnknownDatabaseError,
+    )
+
+    msg = str(exc)
+
+    if isinstance(exc, pge.UniqueViolation):
+        return UniqueViolationError(msg, original=exc, dialect="postgres")
+    if isinstance(exc, pge.ForeignKeyViolation):
+        return ForeignKeyViolationError(msg, original=exc, dialect="postgres")
+    if isinstance(exc, pge.NotNullViolation):
+        return NotNullViolationError(msg, original=exc, dialect="postgres")
+    if isinstance(exc, pge.CheckViolation):
+        return CheckViolationError(msg, original=exc, dialect="postgres")
+    if isinstance(exc, pge.DeadlockDetected):
+        return DeadlockError(msg, original=exc, dialect="postgres")
+    if isinstance(exc, (pge.QueryCanceled, pge.LockNotAvailable)):
+        return QueryTimeoutError(msg, original=exc, dialect="postgres")
+    if isinstance(exc, psycopg.errors.IntegrityError):
+        # Qualquer outra violação de constraint não coberta pelos 4 casos específicos acima
+        # (ex: EXCLUDE constraint) — categoria base, nunca uma adivinhação mais específica.
+        return IntegrityViolationError(msg, original=exc, dialect="postgres")
+    if isinstance(exc, (pge.ConnectionTimeout, pge.SqlclientUnableToEstablishSqlconnection)):
+        return DatabaseConnectionError(msg, original=exc, dialect="postgres")
+    if isinstance(exc, psycopg.OperationalError):
+        return DatabaseConnectionError(msg, original=exc, dialect="postgres")
+    if isinstance(exc, psycopg.ProgrammingError):
+        return ProgrammingError(msg, original=exc, dialect="postgres")
+    if isinstance(exc, psycopg.DataError):
+        return DataError(msg, original=exc, dialect="postgres")
+    if isinstance(exc, psycopg.NotSupportedError):
+        return NotSupportedError(msg, original=exc, dialect="postgres")
+
+    return UnknownDatabaseError(msg, original=exc, dialect="postgres")

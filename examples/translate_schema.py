@@ -2,6 +2,7 @@
 
 Rodar: python examples/translate_schema.py
 """
+
 from dbbridge import translate
 
 SQLITE_SCHEMA = """

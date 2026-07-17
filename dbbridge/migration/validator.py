@@ -1,5 +1,6 @@
 """Validação pós-migração: contagem de linhas (sempre) e checksum por tabela (quando possível) —
 prova que os dados migrados são os mesmos, não só "a mesma quantidade"."""
+
 from __future__ import annotations
 
 import hashlib
@@ -41,8 +42,13 @@ class ValidationReport:
         return {
             "all_ok": self.all_ok,
             "tables": [
-                {"table": t.table, "source_count": t.source_count, "target_count": t.target_count,
-                 "counts_match": t.counts_match, "checksums_match": t.checksums_match}
+                {
+                    "table": t.table,
+                    "source_count": t.source_count,
+                    "target_count": t.target_count,
+                    "counts_match": t.counts_match,
+                    "checksums_match": t.checksums_match,
+                }
                 for t in self.tables
             ],
         }
@@ -62,8 +68,13 @@ def _row_checksum(connection, table: str, columns: list[str]) -> str:
     return h.hexdigest()
 
 
-def validate_table(source_connection, target_connection, table: str, columns: list[str] | None = None,
-                    skip_checksum_above: int = 100_000) -> TableValidation:
+def validate_table(
+    source_connection,
+    target_connection,
+    table: str,
+    columns: list[str] | None = None,
+    skip_checksum_above: int = 100_000,
+) -> TableValidation:
     source_count = source_connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
     target_count = target_connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
 
@@ -72,12 +83,18 @@ def validate_table(source_connection, target_connection, table: str, columns: li
         source_checksum = _row_checksum(source_connection, table, columns)
         target_checksum = _row_checksum(target_connection, table, columns)
 
-    return TableValidation(table=table, source_count=source_count, target_count=target_count,
-                            source_checksum=source_checksum, target_checksum=target_checksum)
+    return TableValidation(
+        table=table,
+        source_count=source_count,
+        target_count=target_count,
+        source_checksum=source_checksum,
+        target_checksum=target_checksum,
+    )
 
 
-def validate(source_connection, target_connection, tables: dict[str, list[str] | None],
-             skip_checksum_above: int = 100_000) -> ValidationReport:
+def validate(
+    source_connection, target_connection, tables: dict[str, list[str] | None], skip_checksum_above: int = 100_000
+) -> ValidationReport:
     """`tables`: mapa nome_tabela -> lista de colunas (ou None pra pular checksum, só contar)."""
     report = ValidationReport()
     for table, columns in tables.items():

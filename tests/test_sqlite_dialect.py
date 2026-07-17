@@ -1,4 +1,5 @@
 """Testes do dialeto SQLite — parser (DDL SQLite -> IR) e renderer (IR -> DDL SQLite)."""
+
 from dbbridge.core.parser import get_parser
 from dbbridge.core.renderer import get_renderer
 from dbbridge.core.types import CanonicalType
@@ -42,8 +43,10 @@ def test_parse_numeric_with_precision_scale():
 
 
 def test_parse_foreign_key():
-    result = _parse("CREATE TABLE bookings(id INTEGER PRIMARY KEY, site_id INTEGER, "
-                     "FOREIGN KEY(site_id) REFERENCES sites(id) ON DELETE CASCADE)")
+    result = _parse(
+        "CREATE TABLE bookings(id INTEGER PRIMARY KEY, site_id INTEGER, "
+        "FOREIGN KEY(site_id) REFERENCES sites(id) ON DELETE CASCADE)"
+    )
     table = result.schema.table("bookings")
     assert len(table.foreign_keys) == 1
     fk = table.foreign_keys[0]
@@ -55,8 +58,10 @@ def test_parse_foreign_key():
 def test_parse_foreign_key_with_on_delete_and_on_update():
     """Regressão: regex genérica de ação de FK capturava 'CASCADE ON' (greedy demais) quando havia
     ON DELETE seguido de ON UPDATE na mesma FK — corrigido pra enumerar ações válidas explicitamente."""
-    result = _parse('CREATE TABLE bookings(id INTEGER PRIMARY KEY, site_id INTEGER, '
-                     'FOREIGN KEY(site_id) REFERENCES sites(id) ON DELETE CASCADE ON UPDATE RESTRICT)')
+    result = _parse(
+        "CREATE TABLE bookings(id INTEGER PRIMARY KEY, site_id INTEGER, "
+        "FOREIGN KEY(site_id) REFERENCES sites(id) ON DELETE CASCADE ON UPDATE RESTRICT)"
+    )
     fk = result.schema.table("bookings").foreign_keys[0]
     assert fk.on_delete == "CASCADE"
     assert fk.on_update == "RESTRICT"
@@ -83,8 +88,7 @@ def test_parse_check_constraint():
 
 
 def test_parse_create_index():
-    result = _parse("CREATE TABLE t(id INTEGER PRIMARY KEY, site_id INTEGER); "
-                     "CREATE INDEX idx_t_site ON t(site_id)")
+    result = _parse("CREATE TABLE t(id INTEGER PRIMARY KEY, site_id INTEGER); CREATE INDEX idx_t_site ON t(site_id)")
     table = result.schema.table("t")
     assert len(table.indexes) == 1
     assert table.indexes[0].name == "idx_t_site"
@@ -92,8 +96,7 @@ def test_parse_create_index():
 
 
 def test_parse_unique_index():
-    result = _parse("CREATE TABLE t(id INTEGER PRIMARY KEY, email TEXT); "
-                     "CREATE UNIQUE INDEX idx_t_email ON t(email)")
+    result = _parse("CREATE TABLE t(id INTEGER PRIMARY KEY, email TEXT); CREATE UNIQUE INDEX idx_t_email ON t(email)")
     assert result.schema.table("t").indexes[0].unique is True
 
 
@@ -151,23 +154,39 @@ def test_parse_varchar_with_space_before_parens():
 
 def test_render_autoincrement():
     from dbbridge.core.ir import Column, Schema, Table
-    schema = Schema(tables=[Table(name="t", columns=[
-        Column("id", CanonicalType.INTEGER, primary_key=True, auto_increment=True, nullable=False),
-    ])])
+
+    schema = Schema(
+        tables=[
+            Table(
+                name="t",
+                columns=[
+                    Column("id", CanonicalType.INTEGER, primary_key=True, auto_increment=True, nullable=False),
+                ],
+            )
+        ]
+    )
     result = get_renderer("sqlite").render_schema(schema)
     assert "INTEGER PRIMARY KEY AUTOINCREMENT" in result.sql
 
 
 def test_render_foreign_key_unique_check_and_index():
     from dbbridge.core.ir import CheckConstraint, Column, ForeignKey, Index, Schema, Table, UniqueConstraint
-    schema = Schema(tables=[Table(
-        name="bookings",
-        columns=[Column("id", CanonicalType.INTEGER, primary_key=True), Column("site_id", CanonicalType.INTEGER)],
-        foreign_keys=[ForeignKey(None, ["site_id"], "sites", ["id"], on_delete="CASCADE")],
-        unique_constraints=[UniqueConstraint(None, ["site_id"])],
-        check_constraints=[CheckConstraint(None, "site_id > 0")],
-        indexes=[Index("idx_bookings_site", ["site_id"])],
-    )])
+
+    schema = Schema(
+        tables=[
+            Table(
+                name="bookings",
+                columns=[
+                    Column("id", CanonicalType.INTEGER, primary_key=True),
+                    Column("site_id", CanonicalType.INTEGER),
+                ],
+                foreign_keys=[ForeignKey(None, ["site_id"], "sites", ["id"], on_delete="CASCADE")],
+                unique_constraints=[UniqueConstraint(None, ["site_id"])],
+                check_constraints=[CheckConstraint(None, "site_id > 0")],
+                indexes=[Index("idx_bookings_site", ["site_id"])],
+            )
+        ]
+    )
     result = get_renderer("sqlite").render_schema(schema)
     assert "FOREIGN KEY(site_id) REFERENCES sites(id) ON DELETE CASCADE" in result.sql
     assert "UNIQUE(site_id)" in result.sql
@@ -177,16 +196,21 @@ def test_render_foreign_key_unique_check_and_index():
 
 def test_render_column_unique_and_default_and_fk_on_update():
     from dbbridge.core.ir import Column, ForeignKey, Schema, Table
-    schema = Schema(tables=[Table(
-        name="t",
-        columns=[
-            Column("id", CanonicalType.INTEGER, primary_key=True),
-            Column("email", CanonicalType.TEXT, unique=True),
-            Column("status", CanonicalType.TEXT, default="'novo'"),
-            Column("site_id", CanonicalType.INTEGER),
-        ],
-        foreign_keys=[ForeignKey(None, ["site_id"], "sites", ["id"], on_update="RESTRICT")],
-    )])
+
+    schema = Schema(
+        tables=[
+            Table(
+                name="t",
+                columns=[
+                    Column("id", CanonicalType.INTEGER, primary_key=True),
+                    Column("email", CanonicalType.TEXT, unique=True),
+                    Column("status", CanonicalType.TEXT, default="'novo'"),
+                    Column("site_id", CanonicalType.INTEGER),
+                ],
+                foreign_keys=[ForeignKey(None, ["site_id"], "sites", ["id"], on_update="RESTRICT")],
+            )
+        ]
+    )
     result = get_renderer("sqlite").render_schema(schema)
     assert "email TEXT UNIQUE" in result.sql
     assert "status TEXT DEFAULT 'novo'" in result.sql
@@ -195,6 +219,7 @@ def test_render_column_unique_and_default_and_fk_on_update():
 
 def test_render_view():
     from dbbridge.core.ir import Schema, View
+
     schema = Schema(views=[View(name="v", query="SELECT 1")])
     result = get_renderer("sqlite").render_schema(schema)
     assert "CREATE VIEW IF NOT EXISTS v AS SELECT 1" in result.sql
@@ -202,15 +227,24 @@ def test_render_view():
 
 def test_render_enum_column_as_check_constraint():
     from dbbridge.core.ir import Column, Schema, Table
-    schema = Schema(tables=[Table(name="t", columns=[
-        Column("status", CanonicalType.ENUM, enum_values=["novo", "fechado"]),
-    ])])
+
+    schema = Schema(
+        tables=[
+            Table(
+                name="t",
+                columns=[
+                    Column("status", CanonicalType.ENUM, enum_values=["novo", "fechado"]),
+                ],
+            )
+        ]
+    )
     result = get_renderer("sqlite").render_schema(schema)
     assert "CHECK(status IN ('novo','fechado'))" in result.sql
 
 
 def test_render_trigger_marked_review_required():
     from dbbridge.core.ir import Schema, Trigger
+
     schema = Schema(triggers=[Trigger(name="trg", table="t", timing="AFTER", event="INSERT", body="...")])
     result = get_renderer("sqlite").render_schema(schema)
     assert not result.ok

@@ -9,6 +9,7 @@ DBBRIDGE_EXAMPLE_PG_DSN antes de rodar, ex:
 Sem a variável definida, o exemplo só imprime instruções e sai (não inventa um fallback que
 esconderia o que de fato está sendo demonstrado: migração cross-dialeto de verdade).
 """
+
 import os
 import sqlite3
 import sys

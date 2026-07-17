@@ -1,7 +1,7 @@
 # Referência da CLI
 
 Todo comando que recebe `--from`/`--to` valida os valores contra `available_parsers()`/
-`available_renderers()` — passar um dialeto desconhecido (`--from oracle`) falha na hora, com a
+`available_renderers()` — passar um dialeto desconhecido (`--from informix`) falha na hora, com a
 lista de dialetos válidos no próprio erro do argparse.
 
 ## `dbbridge scan --from <origem> --to <destino> <path> [--json]`

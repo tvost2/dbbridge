@@ -2,6 +2,7 @@
 destino -> SQL destino. É o módulo que `cli.py translate`/`scan`/`patch` chamam — a única peça que
 precisa saber que a pipeline tem essas 2 etapas; parsers/renderers continuam sem se conhecerem.
 """
+
 from __future__ import annotations
 
 from dataclasses import dataclass, field

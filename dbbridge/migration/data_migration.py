@@ -5,6 +5,7 @@ em lotes. Não infere schema aqui — recebe a lista de tabelas (normalmente as 
 
 Nunca faz DROP/TRUNCATE sozinho — se a tabela destino já tem linha, ver `on_conflict` (default:
 'append', nunca sobrescreve sem pedir)."""
+
 from __future__ import annotations
 
 from dataclasses import dataclass, field

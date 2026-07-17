@@ -1,4 +1,5 @@
 """Testes puros de reports/report.py — normalização de dataclass/dict/list/Path pra texto/JSON."""
+
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -22,6 +23,7 @@ def test_render_report_json_with_plain_dataclass():
     payload = _Outer(total=2, items=["a", "b"], inner=_Inner(name="x", path=Path("a.py")))
     text = render_report("Título", payload, fmt="json")
     import json
+
     parsed = json.loads(text)
     assert parsed["title"] == "Título"
     assert parsed["data"]["total"] == 2
@@ -41,8 +43,10 @@ def test_render_report_prefers_to_dict_when_available():
     class WithToDict:
         def to_dict(self):
             return {"custom": True}
+
     text = render_report("T", WithToDict(), fmt="json")
     import json
+
     assert json.loads(text)["data"] == {"custom": True}
 
 
@@ -52,5 +56,6 @@ def test_render_report_text_with_list_of_scalars():
     class Wrapper:
         def to_dict(self):
             return payload
+
     text = render_report("T", Wrapper(), fmt="text")
     assert "a" in text and "b" in text and "c" in text

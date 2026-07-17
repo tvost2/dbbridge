@@ -5,6 +5,7 @@ restaurar o backup do BANCO ORIGEM (nunca tentar "desfazer" writes já commitado
 reverso, que é frágil e pode mascarar erro). Ver README.md pra orientação de backup do banco antes
 de qualquer `migrate-data`.
 """
+
 from __future__ import annotations
 
 from collections import defaultdict
@@ -49,9 +50,11 @@ class DatabaseSnapshot:
     def create(self, dsn: str, dest_path: Path) -> None:
         raise NotImplementedError(
             f"Snapshot de banco pro dialeto '{self.dialect}' ainda não implementado — "
-            "faça backup manual antes de rodar migrate-data (ver README.md).")
+            "faça backup manual antes de rodar migrate-data (ver README.md)."
+        )
 
     def restore(self, dsn: str, snapshot_path: Path) -> None:
         raise NotImplementedError(
             f"Restore de banco pro dialeto '{self.dialect}' ainda não implementado — "
-            "restaure o backup manual feito antes da migração.")
+            "restaure o backup manual feito antes da migração."
+        )

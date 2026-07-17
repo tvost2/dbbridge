@@ -4,6 +4,7 @@ e o DSN por uma connection string de Postgres pra rodar o MESMO código contra P
 
 Rodar: python examples/compat_mode.py
 """
+
 import tempfile
 from pathlib import Path
 

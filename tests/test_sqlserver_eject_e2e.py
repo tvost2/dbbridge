@@ -2,7 +2,6 @@
 Nota: testes com servidor SQL Server real (LocalDB) requerem configuração local.
 Estes testes validam: suporte básico, capabilities, DDL generation."""
 
-import pytest
 
 from dbbridge.compat.runtime import _PLACEHOLDER_STYLE, _SUPPORTED_TARGETS
 from dbbridge.dialects.sqlserver import SqlServerParser, SqlServerRenderer
@@ -147,5 +146,5 @@ class TestSqlServerMigrationCapabilities:
         """SQL Server deve suportar pelo menos Python, JavaScript, TypeScript."""
         caps = get_database_capabilities("sqlserver")
         assert caps.supported_languages is not None
-        langs_lower = [l.lower() for l in caps.supported_languages]
+        langs_lower = [lang.lower() for lang in caps.supported_languages]
         assert "python" in langs_lower or "py" in langs_lower

@@ -4,6 +4,7 @@ gerar algo seguro (ex: Trigger — corpo é texto bruto do dialeto ORIGEM, quase
 com o destino), o renderer devolve isso como uma `RenderFinding` REVIEW_REQUIRED em vez de copiar
 o texto original cegamente (isso seria "inventar tradução perigosa").
 """
+
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
@@ -49,8 +50,7 @@ def get_renderer(dialect: str) -> DialectRenderer:
     try:
         return _RENDERERS[dialect]
     except KeyError:
-        raise ValueError(f"Dialeto sem renderer registrado: {dialect!r}. "
-                          f"Disponíveis: {sorted(_RENDERERS)}") from None
+        raise ValueError(f"Dialeto sem renderer registrado: {dialect!r}. Disponíveis: {sorted(_RENDERERS)}") from None
 
 
 def available_renderers() -> list[str]:

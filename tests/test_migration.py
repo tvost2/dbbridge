@@ -1,4 +1,5 @@
 """Testes de migração de schema, dados e validação — integração real contra SQLite<->Postgres."""
+
 import sqlite3
 
 from dbbridge.compat.runtime import connect
@@ -162,8 +163,111 @@ def test_rollback_code_changes_restores_from_codemod_backup(tmp_path):
 
 def test_database_snapshot_is_explicit_not_implemented(tmp_path):
     import pytest
+
     snapshot = DatabaseSnapshot("postgres")
     with pytest.raises(NotImplementedError, match="postgres"):
         snapshot.create("dsn", tmp_path / "snapshot.dump")
     with pytest.raises(NotImplementedError, match="postgres"):
         snapshot.restore("dsn", tmp_path / "snapshot.dump")
+
+
+def test_migrate_schema_applies_ddl_against_real_duckdb(tmp_path):
+    import pytest
+
+    pytest.importorskip("duckdb")
+
+    target = connect("sqlite", "duckdb", str(tmp_path / "schema_test.duckdb"))
+    # AUTOINCREMENT vira CREATE SEQUENCE + CREATE TABLE (DuckDB nao tem SERIAL/IDENTITY -- ver
+    # dialects/duckdb.py) -- 2 statements, nao 1, ao contrario de sqlite/postgres/mysql.
+    sql = "CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL)"
+    result = migrate_schema(sql, "sqlite", "duckdb", target_connection=target)
+    assert result.statements_executed == 2
+
+    rows = target.execute("SELECT column_name FROM information_schema.columns WHERE table_name=?", ("t",)).fetchall()
+    col_names = {r[0] for r in rows}
+    assert "name" in col_names
+    target.close()
+
+
+def test_full_schema_and_data_migration_sqlite_to_duckdb(tmp_path, sqlite_path):
+    import pytest
+
+    pytest.importorskip("duckdb")
+
+    # 1. Cria e popula o banco ORIGEM (SQLite de verdade).
+    src_raw = sqlite3.connect(sqlite_path)
+    src_raw.execute("CREATE TABLE products(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, price REAL)")
+    for i in range(5):
+        src_raw.execute("INSERT INTO products(name, price) VALUES (?, ?)", (f"Produto {i}", 10.0 + i))
+    src_raw.commit()
+    src_raw.close()
+
+    source_sql = "CREATE TABLE products(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, price REAL)"
+
+    # 2. Migra o SCHEMA pro DuckDB.
+    target = connect("sqlite", "duckdb", str(tmp_path / "data_test.duckdb"))
+    schema_result = migrate_schema(source_sql, "sqlite", "duckdb", target_connection=target)
+    assert schema_result.statements_executed >= 1  # CREATE SEQUENCE + CREATE TABLE (auto-incremento via sequence)
+
+    # 3. Migra os DADOS.
+    source = connect("sqlite", "sqlite", sqlite_path)
+    data_result = migrate_data(source, target, tables=["products"])
+    assert data_result.total_rows == 5
+    assert data_result.all_counts_match
+
+    # 4. Valida contagens + checksum.
+    validation = validate(source, target, tables={"products": ["id", "name", "price"]})
+    assert validation.all_ok
+    assert validation.tables[0].checksums_match is True
+
+    source.close()
+    target.close()
+
+
+def test_migrate_schema_applies_ddl_against_real_snowflake(snowflake_raw_conn, snowflake_dsn):
+    target = connect("sqlite", "snowflake", snowflake_dsn)
+    # AUTOINCREMENT/IDENTITY sao sinonimos de coluna na Snowflake (ao contrario do DuckDB, que nao
+    # tem SERIAL/IDENTITY e precisa de CREATE SEQUENCE + CREATE TABLE) -- 1 statement, nao 2.
+    sql = "CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL)"
+    result = migrate_schema(sql, "sqlite", "snowflake", target_connection=target)
+    assert result.statements_executed == 1
+
+    # Snowflake normaliza identificador nao-citado pra MAIUSCULA -- table_name e column_name vem
+    # em maiuscula tanto na condicao WHERE quanto no resultado (verificado empiricamente).
+    rows = target.execute(
+        "SELECT column_name FROM information_schema.columns WHERE table_name=?", ("T",)
+    ).fetchall()
+    col_names = {r[0] for r in rows}
+    assert "NAME" in col_names
+    target.close()
+
+
+def test_full_schema_and_data_migration_sqlite_to_snowflake(tmp_path, sqlite_path, snowflake_raw_conn, snowflake_dsn):
+    # 1. Cria e popula o banco ORIGEM (SQLite de verdade).
+    src_raw = sqlite3.connect(sqlite_path)
+    src_raw.execute("CREATE TABLE products(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, price REAL)")
+    for i in range(5):
+        src_raw.execute("INSERT INTO products(name, price) VALUES (?, ?)", (f"Produto {i}", 10.0 + i))
+    src_raw.commit()
+    src_raw.close()
+
+    source_sql = "CREATE TABLE products(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, price REAL)"
+
+    # 2. Migra o SCHEMA pro Snowflake.
+    target = connect("sqlite", "snowflake", snowflake_dsn)
+    schema_result = migrate_schema(source_sql, "sqlite", "snowflake", target_connection=target)
+    assert schema_result.statements_executed == 1
+
+    # 3. Migra os DADOS.
+    source = connect("sqlite", "sqlite", sqlite_path)
+    data_result = migrate_data(source, target, tables=["products"])
+    assert data_result.total_rows == 5
+    assert data_result.all_counts_match
+
+    # 4. Valida contagens + checksum.
+    validation = validate(source, target, tables={"products": ["id", "name", "price"]})
+    assert validation.all_ok
+    assert validation.tables[0].checksums_match is True
+
+    source.close()
+    target.close()

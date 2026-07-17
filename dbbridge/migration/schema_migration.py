@@ -1,6 +1,7 @@
 """Migração de SCHEMA: pega o Schema (IR) já parseado da origem, renderiza pro destino, e aplica
 (executa o DDL gerado) contra uma conexão real do destino. Separado de data_migration.py de
 propósito — schema primeiro (Fase 1), dados depois (Fase 4), sempre nessa ordem."""
+
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -44,7 +45,9 @@ def apply_schema(target_connection, target_sql: str) -> int:
     return count
 
 
-def migrate_schema(source_sql: str, source_dialect: str, target_dialect: str, target_connection=None) -> SchemaMigrationResult:
+def migrate_schema(
+    source_sql: str, source_dialect: str, target_dialect: str, target_connection=None
+) -> SchemaMigrationResult:
     """Fluxo completo: traduz e (se `target_connection` for passado) aplica. Sem conexão, só devolve
     o SQL traduzido pra revisão (dry-run implícito)."""
     target_sql, findings = render_target_ddl(source_sql, source_dialect, target_dialect)
@@ -52,5 +55,5 @@ def migrate_schema(source_sql: str, source_dialect: str, target_dialect: str, ta
     if target_connection is not None:
         executed = apply_schema(target_connection, target_sql)
     return SchemaMigrationResult(
-        sql=target_sql, statements_executed=executed,
-        review_required_count=len(findings), findings=findings)
+        sql=target_sql, statements_executed=executed, review_required_count=len(findings), findings=findings
+    )

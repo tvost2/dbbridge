@@ -3,6 +3,7 @@ convertendo DDL do dialeto pra `Schema` (IR). Não é um parser SQL genérico de
 dialeto reconhece SÓ o subconjunto de sintaxe que ele mesmo produz/aceita, e qualquer coisa que não
 reconheça vira uma `Ambiguity` reportada, nunca uma adivinhação.
 """
+
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
@@ -52,8 +53,7 @@ def get_parser(dialect: str) -> DialectParser:
     try:
         return _PARSERS[dialect]
     except KeyError:
-        raise ValueError(f"Dialeto sem parser registrado: {dialect!r}. "
-                          f"Disponíveis: {sorted(_PARSERS)}") from None
+        raise ValueError(f"Dialeto sem parser registrado: {dialect!r}. Disponíveis: {sorted(_PARSERS)}") from None
 
 
 def available_parsers() -> list[str]:

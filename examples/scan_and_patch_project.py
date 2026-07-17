@@ -3,6 +3,7 @@ aplicar as mudanças de código seguras automaticamente (com backup + rollback).
 
 Rodar: python examples/scan_and_patch_project.py
 """
+
 import shutil
 import tempfile
 import textwrap
@@ -12,7 +13,7 @@ from dbbridge.codemod.codemod import apply_changes, plan_file
 from dbbridge.migration.rollback import rollback_code_changes
 from dbbridge.scanner.scanner import scan_project
 
-APP_CODE = '''
+APP_CODE = """
 def get_user(conn, user_id):
     return conn.execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
 
@@ -23,7 +24,7 @@ def upsert_setting(conn, key, value):
 
 def list_tables(conn):
     return conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
-'''
+"""
 
 
 def main():

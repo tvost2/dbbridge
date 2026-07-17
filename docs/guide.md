@@ -74,10 +74,9 @@ Casos que geram `REVIEW_REQUIRED` na Fase 1:
 5. Usar `core/sql_lex.py` (`split_statements`, `split_top_level_commas`, `strip_outer_parens`) em vez
    de reimplementar split respeitando parênteses/aspas — todo dialeto compartilha essa peça.
 
-Enquanto o dialeto não tem parser/renderer reais, registre um stub via
-`dialects/_stub.py:NotImplementedDialectParser/Renderer("nome", "Fase N")` — isso faz
-`dbbridge dialects` já listar o dialeto como "conhecido, ainda não implementado" em vez de um erro
-genérico de dialeto desconhecido (é exatamente o que `mysql.py`/`sqlserver.py` fazem hoje).
+Dialetos experimentais devem ficar fora de `dialects/__init__.py` ate terem parser, renderer e
+testes suficientes para entrar no catalogo comercial. O objetivo e evitar que a CLI anuncie suporte
+que ainda nao esta pronto para venda.
 
 ## Fluxo de migração de dados completo
 
@@ -112,10 +111,778 @@ Rollback de **código** (as mudanças que `apply`/`codemod` fizeram) é diferent
 automatizado: todo `apply_changes` grava backup antes de escrever, e `dbbridge rollback <path>`
 restaura a partir do backup mais antigo por arquivo (ou seja, o estado anterior à primeira mudança).
 
+## Tradução de erros
+
+O Compatibility Mode (`compat/runtime.py::connect()`) já traduzia a SINTAXE da query entre
+dialetos (placeholder `?`/`%s`, `last_insert_rowid()`/`lastval()`, `INSERT OR IGNORE`/`ON CONFLICT
+DO NOTHING`). Faltava o outro lado do mesmo problema: cada driver nativo (`sqlite3`, `psycopg`,
+`pymysql`, `pymongo`) levanta sua PRÓPRIA hierarquia de exceções — código que capturasse
+`sqlite3.IntegrityError` simplesmente parava de capturar qualquer coisa assim que o mesmo
+`connect()` apontasse pra Postgres/MySQL/MongoDB.
+
+`dbbridge.errors` resolve isso com uma hierarquia canônica, independente de driver:
+
+```python
+from dbbridge import connect
+from dbbridge.errors import UniqueViolationError, ForeignKeyViolationError, DeadlockError
+
+db = connect(source_dialect="sqlite", target_dialect="postgres", dsn="host=... dbname=...")
+try:
+    db.execute("INSERT INTO users(email) VALUES (?)", (email,))
+    db.commit()
+except UniqueViolationError:
+    ...  # mesmo código, não importa se o destino é sqlite, postgres, mysql ou mongodb
+```
+
+`Cursor.execute()` (Compatibility Mode) e `MongoSimulationExecutor._run_pymongo_simulation`
+(simulação NoSQL) chamam `translate_error(target_dialect, exc)` automaticamente — nenhuma
+mudança de código é necessária pra ganhar isso, é o mesmo `execute()`/`simulate()` de sempre.
+
+### Hierarquia
+
+```
+DBBridgeError
+├── IntegrityViolationError      (violação de constraint — categoria base)
+│   ├── UniqueViolationError      (chave única/primária duplicada)
+│   ├── ForeignKeyViolationError  (referência inválida)
+│   ├── NotNullViolationError     (campo obrigatório recebeu NULL)
+│   └── CheckViolationError       (CHECK constraint / validador de schema)
+├── DataError                    (tipo/valor incompatível)
+├── OperationalError             (falha operacional — categoria base)
+│   ├── DatabaseConnectionError   (falha de conexão)
+│   ├── QueryTimeoutError         (operação cancelada por timeout)
+│   └── DeadlockError             (transações concorrentes travadas)
+├── ProgrammingError              (sintaxe inválida, tabela/coluna/coleção inexistente)
+├── NotSupportedError             (destino não suporta o recurso pedido)
+└── UnknownDatabaseError          (driver levantou algo não reconhecido — nunca uma adivinhação)
+```
+
+Toda exceção canônica preserva a exceção NATIVA original em `.original` (e como `__cause__`, via
+`raise ... from e`), pra quem precisar do detalhe específico do driver.
+
+### Mapeamento por dialeto
+
+| Categoria canônica | SQLite (mensagem) | PostgreSQL (`psycopg.errors`) | MySQL (`pymysql.err`, errno) | MongoDB (`pymongo.errors`) |
+|---|---|---|---|---|
+| `UniqueViolationError` | `UNIQUE constraint failed` | `UniqueViolation` | `IntegrityError` (1062, 1169) | `DuplicateKeyError`, código 11000/11001 |
+| `ForeignKeyViolationError` | `FOREIGN KEY constraint failed` | `ForeignKeyViolation` | `IntegrityError` (1451, 1452, 1216, 1217) | — |
+| `NotNullViolationError` | `NOT NULL constraint failed` | `NotNullViolation` | `IntegrityError` (1048) | — |
+| `CheckViolationError` | `CHECK constraint failed` | `CheckViolation` | `IntegrityError` (3819) | código 121 (validação de documento) |
+| `DeadlockError` | `database is locked` (contenção, não deadlock detectado) | `DeadlockDetected` | `OperationalError` (1213) | — |
+| `QueryTimeoutError` | — | `QueryCanceled`, `LockNotAvailable` | `OperationalError` (1205) | `ExecutionTimeout`, código 50 |
+| `DatabaseConnectionError` | arquivo inacessível | `OperationalError`, `ConnectionTimeout` | `OperationalError` (2003/2006/2013), `InterfaceError` | `ConnectionFailure`, `ServerSelectionTimeoutError`, `NetworkTimeout` |
+| `ProgrammingError` | `no such table/column`, erro de sintaxe | `ProgrammingError` | `OperationalError` (1146/1054/1064), `ProgrammingError` | `OperationFailure`/`ConfigurationError` sem código reconhecido |
+
+Casos não listados na tabela caem na categoria BASE mais próxima (ex: uma violação de integridade
+sem classe específica reconhecida vira `IntegrityViolationError`, não uma adivinhação de qual das 4
+subclasses seria) — mesmo princípio de "nunca inventar tradução perigosa" do resto da IR.
+
+## Migração multi-banco automática (`auto`) e conciliação por IA
+
+`dbbridge auto` (e a função `automation/auto.py::auto_transition()` por trás dela) é o comando
+"cola dbbridgekit no projeto e deixa ele estudar/trocar de banco" — planeja, aplica schema, migra
+dados e valida no máximo possível automaticamente, para os 4 bancos suportados (SQLite, PostgreSQL,
+MySQL relacionais + MongoDB documental). Dois pedaços que antes existiam como módulos isolados
+(`automation/mongodb.py::MongoSimulationExecutor` e `automation/hybrid.py`) agora são alcançáveis
+por esse único fluxo:
+
+### Simulação real de destino documental (MongoDB)
+
+Antes, um plano com `--to mongodb` só produzia blueprint pra leitura — nunca chegava a rodar nada
+de verdade, mesmo já existindo um executor de simulação PyMongo real e testado. Passar
+`--mongo-target-uri` (CLI) ou `mongo_target_uri=` (API) aciona
+`simulate_document_transition()`, que roda a simulação de verdade num banco/database temporário:
+
+```python
+from dbbridge.automation.auto import auto_transition
+
+result = auto_transition(
+    schema_sql, "sqlite", "mongodb",
+    mongo_target_uri="mongodb://localhost:27017",   # ou "memory://" pra rodar sem PyMongo instalado
+    mongo_fixtures={"users": [{"id": 1, "name": "A"}]},
+    mongo_environment="development",
+)
+result.mongo_simulation.documents_simulated  # {"users": 1}
+```
+
+```bash
+dbbridge auto --from sqlite --to mongodb schema.sql --mongo-target-uri mongodb://localhost:27017
+```
+
+Dois gates de segurança INDEPENDENTES continuam intactos e não são contornados por essa mudança:
+
+1. `plan.blocked` (schemas com `TRIGGER`, ou destinos sem adapter nenhum) continua impedindo até a
+   simulação — `auto_transition()` simplesmente pula a chamada (`mongo_simulation` fica `None`) em
+   vez de propagar o erro.
+2. `MongoSimulationExecutor.simulate()` recusa rodar contra uma URI que pareça produção
+   (`is_safe_simulation_uri`), a menos que `--mongo-confirm-production`/`mongo_confirm_production=True`
+   seja passado explicitamente. Aplicação real em produção nunca acontece por acidente — e a
+   aplicação real de schema (não simulação) continua bloqueada em `executor.py` pra qualquer alvo
+   não-relacional, sem exceção.
+
+### Conciliação por IA (`hybrid.py`)
+
+`--ai` (`use_ai=True`) já existia e continua sendo o relatório de prontidão simples. `--ai-conciliation`
+(`use_ai_conciliation=True`) é mais granular: manda o blueprint (sempre com segredos redigidos via
+`sanitize_text()`) pro backend do PRÓPRIO cliente, que devolve uma decisão por entidade (embed vs.
+reference, particionamento, etc.). Cada decisão da IA é validada contra o schema real
+(`validate_ai_response` rejeita referência a entidade inexistente, ou `ready=true` num plano não
+executável) antes de virar `conciliated_plan`:
+
+```bash
+dbbridge auto --from sqlite --to mongodb schema.sql --ai-conciliation \
+  --ai-endpoint https://seu-backend.exemplo.com/advise --client-token "$MEU_TOKEN"
+```
+
+Se a IA sugerir algo que CONTRADIGA uma decisão determinística já tomada pelas regras
+(`origin="rule"`), o conflito fica registrado em `conciliated_plan.conflicts` e bloqueia
+`result.ok` — nunca resolvido silenciosamente a favor da IA, sempre revisão humana.
+
+Sem `DBBRIDGE_AI_ENDPOINT`/`DBBRIDGE_CLIENT_TOKEN` (ou os parâmetros equivalentes) configurados,
+`--ai-conciliation` degrada de forma graciosa: `conciliated_plan` fica `None` e o resto do fluxo
+determinístico continua normalmente — mesmo princípio de "IA nunca quebra o caminho determinístico"
+do restante do módulo.
+
+## Conversão definitiva e remoção do DBBridge (`eject`)
+
+Tudo que foi descrito até aqui (`connect()`, `auto`, tradução de erro) pressupõe que o DBBridge
+continua rodando dentro da aplicação em produção. O `eject` é o caminho oposto: analisa um projeto
+que hoje usa DBBridge (ou um driver nativo/ORM/query builder qualquer) e converte o CÓDIGO da
+aplicação pra usar só o banco-alvo — ao final, o DBBridge deixa de ser dependência de runtime.
+
+```bash
+dbbridge eject ./meu-projeto --target postgres                       # so analisa + dry-run (padrão seguro)
+dbbridge eject ./meu-projeto --target postgres --schema-file schema.sql --source-dialect sqlite --apply
+dbbridge eject ./meu-projeto --target postgres --schema-file schema.sql --source-dialect sqlite --finalize
+dbbridge eject ./meu-projeto --rollback
+```
+
+Alias: `dbbridge refactor` é o mesmo comando (`eject` é o nome canônico — o objetivo é justamente
+permitir sair, "eject", da dependência do DBBridge).
+
+### Princípio central
+
+```text
+scanner (AST real em Python; regex declarado em JS/TS)
+  -> ProjectPersistenceIR (pontos de conexão/query/dependência encontrados)
+  -> planner (reaproveita core.planner/automation.planner/reverse_inference — nunca reinventa)
+  -> patches (Patch por arquivo, nunca escreve nada até --apply)
+  -> executor (só aplica o que passa no gate de confiança)
+  -> --migrate (reaproveita migration/ + gates de produção)
+  -> --validate (ferramentas do PRÓPRIO projeto — nunca instala nada global)
+  -> --finalize (remove o DBBridge só quando TODOS os critérios batem)
+```
+
+A IA (`ai_rewrite.py`) só entra pra casos que o planner determinístico não sabe resolver sozinho, e
+mesmo assim só pode propor a reescrita de UM span específico já identificado pelo scanner — nunca
+"edite o arquivo como quiser". Toda resposta da IA é validada contra um schema (campo obrigatório,
+escopo de arquivo/linha exato, sem operação destrutiva nova, sem segredo) antes de virar patch; uma
+resposta inválida é rejeitada, nunca aplicada com um "melhor esforço".
+
+### Modos
+
+| Flag | O que faz |
+|---|---|
+| (nenhuma) | Equivale a `--analyze --dry-run` — nunca escreve nada, esse é o padrão seguro. |
+| `--analyze` | Varre o projeto e monta o `ProjectPersistenceIR` (conexões, queries, dependências, testes). |
+| `--dry-run` | Gera os patches e mostra o que seria feito, sem tocar em nenhum arquivo. |
+| `--apply` | Aplica no código só as transformações que passam no gate de confiança (backup automático). |
+| `--migrate` | Aplica schema + migra dados reais, passando pelos gates de produção/backup. |
+| `--validate` | Roda lint/type-check/testes do PRÓPRIO projeto + validação de contagem/checksum. |
+| `--finalize` | Remove o import/dependência do DBBridge — só quando não sobra nenhuma chamada `dbbridge.connect()`. |
+| `--rollback` | Restaura código e arquivos de dependência a partir do backup mais antigo (`.dbbridge/backups/`). |
+
+### Níveis de suporte por banco
+
+`dbbridge/refactor/capabilities.py` é o registro único de verdade (evita o tipo de bug que já
+aconteceu uma vez com MongoDB, com flags contraditórias em dois arquivos diferentes):
+
+| Nível | Significado |
+|---|---|
+| `unsupported` | Nada — nem detecção de código. |
+| `analyze_only` | Scanner detecta uso (import/driver), mas sem parser/blueprint pra esse banco. |
+| `blueprint_only` | Planner gera blueprint semântico real (via os projetores genéricos já existentes), mas sem rewrite de código nem execução real. |
+| `rewrite_supported` | Além do blueprint, sabe reescrever import/conexão no código — mas sem migração real de schema/dados. |
+| `migration_supported` | Rewrite + migração real de schema e dados, com validação de contagem/checksum. |
+| `fully_supported` | Tudo acima, testado ponta a ponta pelo fluxo `eject` completo neste repositório. |
+
+| Banco | Nível |
+|---|---|
+| SQLite, PostgreSQL, MySQL/MariaDB | `fully_supported` |
+| DuckDB, Snowflake | `migration_supported` (Compatibility Mode + migração real de schema/dados contra um servidor/conta real; falta só o fluxo `eject` orquestrado completo) |
+| MongoDB | `rewrite_supported` (simulação real via PyMongo já existe; apply de produção continua fora de escopo) |
+| SQL Server, Oracle, DB2, BigQuery, Redshift, CouchDB, Firestore, Redis, DynamoDB, Neo4j, JanusGraph, Cassandra, ScyllaDB, Elasticsearch, OpenSearch | `partial` (parser/renderer real, ou Capability Analyzer + Strategy Planner semântico no caso NoSQL, todos testados — sem driver de conexão real nem migração/apply) |
+
+Nenhum banco permanece em `blueprint_only`/`analyze_only` nesta versão (`refactor/capabilities.py`
+é a fonte de verdade — consulte-a diretamente, ou `GET /v1/targets`, em vez desta tabela quando
+precisar do estado exato).
+
+`dbbridge eject` nunca marca uma transformação como concluída quando só gerou blueprint — `--apply`
+e `--finalize` recusam explicitamente pra qualquer banco abaixo de `rewrite_supported`.
+
+### Linguagens e detecção
+
+Python usa `ast` de verdade (mesmo princípio de `codemod/codemod.py`/`scanner/scanner.py`): detecta
+import (inclusive alias, `from dbbridge... import connect as db_connect`), chamada de conexão
+(extraindo a expressão do DSN original — literal, variável ou chamada — sem nunca reavaliar) e
+queries com placeholder. JavaScript/TypeScript usam detecção por REGEX declarada (não existe parser
+JS/TS na stdlib do Python) — por isso toda detecção JS/TS carrega confiança mais baixa e
+`requires_ai=True` por padrão, nunca fingindo a mesma certeza da AST real do Python.
+
+Frameworks reconhecidos (`frameworks/`): drivers nativos (`sqlite3`, `psycopg`/`psycopg2`, `pymysql`,
+`pymongo`, `pg`, `mysql2`, MongoDB Node Driver, `redis-py`/`ioredis`, `cassandra-driver`,
+`neo4j-python-driver`, clientes Elasticsearch/OpenSearch, drivers de nuvem) e ORMs/query builders
+(SQLAlchemy, Django ORM, Prisma, Sequelize, TypeORM, Knex, Mongoose).
+
+Java, C#, Go, PHP, Ruby, Rust têm o mesmo contrato (`languages/base.py::LanguageAdapter`) mas ainda
+não têm adaptador concreto nesta versão.
+
+### Conversão NoSQL -> SQL (inferência reversa)
+
+Pro sentido contrário de tudo que o resto do projeto já fazia (SQL sempre era a origem), o eject tem
+`reverse_inference.py::infer_schema_from_documents()`: a partir de amostras de documentos
+(`{"users": [{"id": 1, "name": "a"}, ...]}`), infere tipo por campo (nunca arriscando — campo
+heterogêneo ou aninhado sempre vira nota `REVIEW_REQUIRED`, nunca uma adivinhação silenciosa),
+detecta referência (`campo_id` -> tabela `campo`/`campos` quando ela existe entre as amostras) e
+produz um `core.ir.Schema` de verdade — que já pode ser renderizado pelo `core.renderer` de
+QUALQUER dialeto relacional existente, sem nenhum código novo de renderização:
+
+```python
+from dbbridge.refactor.reverse_inference import infer_schema_from_documents
+from dbbridge.core.renderer import get_renderer
+
+report = infer_schema_from_documents({
+    "sites": [{"_id": 1, "name": "Site A"}],
+    "users": [{"_id": 1, "name": "Alice", "site_id": 1, "active": True}],
+})
+sql = get_renderer("postgres").render_schema(report.schema).sql
+```
+
+### Estilos de saída
+
+- `native-driver`: driver recomendado pro banco-alvo (`psycopg` pra PostgreSQL, `pymysql` pra MySQL,
+  `pymongo`/MongoDB Node Driver pra MongoDB, etc.).
+- `preserve-current-style`: quando o ORM atual já suporta o banco-alvo (SQLAlchemy/Django ORM/Prisma/
+  Sequelize de SQLite pra PostgreSQL, por exemplo), só a configuração de conexão muda — nível de
+  confiança `high`, sem reescrever modelos.
+- `orm`/`repository`: documentados como modos de saída; a reescrita real de modelos de ORM (campos/
+  tipos do Django, schema do Prisma, entidades do TypeORM/Sequelize) fica fora de escopo nesta
+  versão — ver "Limitações reais" abaixo.
+
+### Segurança
+
+Os mesmos princípios já estabelecidos no resto do projeto, extendidos pro `eject`:
+
+- **Produção nunca por acidente** (`safety.py::is_production_looking_dsn`): um DSN só é tratado
+  como seguro se tiver marcador local explícito (`localhost`/`127.0.0.1`) ou estiver na lista
+  `--allow-host`; nome de banco sozinho nunca basta pra concluir que é seguro.
+- **`--migrate` exige** `--confirm-production` (se o DSN parecer produção), `--allow-host` e
+  `--backup-confirmed` — faltando qualquer um, o gate bloqueia com motivo explícito.
+- **Segredo nunca sai da máquina do cliente**: `sanitize_text()` (reaproveitado de
+  `automation/hybrid.py`) mascara antes de qualquer payload ir pra IA; se um patch da IA tentar
+  introduzir um segredo no código, é rejeitado (`ai_rewrite.py`).
+- **Operação destrutiva nunca é gerada automaticamente**: `safety.py::detect_destructive_statements`
+  bloqueia qualquer patch de IA que introduza `DROP`/`TRUNCATE`/`DELETE` que não existia no original.
+- **Backup sempre antes de escrever** (`patches.py::backup_file`) — nome do backup codifica o
+  caminho INTEIRO (não só o nome do arquivo), pra nunca colidir entre arquivos de mesmo nome em
+  pastas diferentes.
+
+### Rollback
+
+`dbbridge eject <path> --rollback` restaura código E arquivos de dependência (`requirements.txt`,
+`package.json`) ao estado anterior à primeira mudança do eject, usando o backup mais antigo
+disponível — rollback de CÓDIGO é sempre possível quando `--apply` já rodou. Rollback de DADOS
+continua sendo um problema separado (mesma resposta de sempre: restaurar o backup do banco de
+ORIGEM feito antes de `--migrate`, nunca desfazer via SQL reverso).
+
+### Finalização
+
+`--finalize` só remove o DBBridge quando:
+
+1. Nenhuma chamada `dbbridge.connect()` continua sem reescrever (verificado re-varrendo o projeto).
+2. O plano não tem bloqueadores semânticos abertos.
+3. Nenhum patch aplicado falhou silenciosamente.
+4. As validações estáticas que rodaram (`ruff`/`mypy`/`pytest`/`compile`) passaram.
+5. Se `--migrate` rodou, a validação de dados aprovou.
+6. Existe backup disponível (rollback continua possível mesmo depois de finalizar).
+
+Faltando qualquer critério, `--finalize` falha com a lista exata de pendências — nunca finaliza
+parcialmente.
+
+### Limitações reais desta versão
+
+- JavaScript/TypeScript não têm parser/AST real — detecção e rewrite ficam em confiança
+  `medium`/`manual`, nunca aplicados automaticamente sem `--allow-medium-confidence`.
+- Rewrite de MODELOS de ORM (campos Django, schema Prisma, entidades TypeORM/Sequelize),
+  migrations geradas e fixtures de teste não são reescritos automaticamente — só detectados e
+  reportados. `preserve-current-style` cobre o caso mais comum (ORM já suporta o banco-alvo) sem
+  precisar disso.
+- Variáveis de configuração (`ConfigurationReference`) são reportadas, não reescritas — convenção
+  de nome de env var varia demais entre projetos pra ter regra determinística segura.
+- Conversão entre duas famílias NoSQL diferentes (ex: MongoDB -> Neo4j) não tem estratégia
+  automática — fica como blocker explícito, nunca uma adivinhação.
+- SQL Server, Oracle, DB2, BigQuery, Redshift têm parser/renderer real (`PARTIAL` — o eject GERA
+  schema/rewrite de verdade pra eles), mas sem driver de conexão real, então sem migração de
+  dados/schema nem apply de produção ainda. DuckDB e Snowflake subiram além disso
+  (`MIGRATION_SUPPORTED`: Compatibility Mode + migração real de schema/dados, testada contra um
+  DuckDB embutido e contra uma conta Snowflake real respectivamente), mas nenhum dos dois ainda
+  passou pelo fluxo `eject` orquestrado completo. Ver `docs/limitations.md` pra lista atual
+  consolidada.
+
+## Camada semântica (`dbbridge/semantic/`)
+
+Um parser + renderer isolados NÃO bastam pra banco NoSQL — o DBBridge precisa entender o
+SIGNIFICADO de uma operação antes de decidir como convertê-la. Por isso, entre parser e
+renderer/projetor/rewriter existe uma camada semântica obrigatória:
+
+```text
+Parser específico -> Semantic Operation IR -> Capability Analyzer -> Strategy Planner
+-> Renderer/Projetor/Rewriter -> Validator
+```
+
+Nada no projeto renderiza direto da saída de um parser sem passar por aqui.
+
+### Semantic Operation IR (`semantic/operations.py`)
+
+Seis dataclasses SEPARADAS — `RelationalOperation`, `DocumentOperation`, `GraphOperation`,
+`SearchOperation`, `KeyValueOperation`, `WideColumnOperation` — cada uma só com os atributos que
+fazem sentido pra sua família (chave-valor não tem "joins", grafo não tem "partition_key").
+
+### Capability Analyzer (`semantic/capability_analyzer.py`)
+
+Compara a operação pedida contra o `FeatureSet` REAL do banco-alvo (`semantic/capabilities.py`, 32
+flags como `supports_transactions`/`supports_change_streams`/`supports_shortest_path`/
+`supports_partition_keys`/...) e devolve um veredito — nunca assume que "tem renderer" implica
+suporte:
+
+```python
+from dbbridge.semantic import DocumentOperation, OperationKind, analyze_operation
+
+op = DocumentOperation(kind=OperationKind.READ, collection="orders", change_stream=True)
+analyze_operation(op, "postgres")
+# CapabilityVerdict(verdict=SUGGEST_ALTERNATIVE, suggested_alternative="Usar LISTEN/NOTIFY ...")
+analyze_operation(op, "mongodb")
+# CapabilityVerdict(verdict=SUPPORTED)
+```
+
+Vereditos: `supported`, `suggest_alternative` (existe alternativa viável — ex: change streams sem
+suporte, mas pub/sub existe), `manual_review` (sem alternativa automática conhecida — ex: Cypher
+`shortestPath()` em MySQL), `unsupported`, `blocked` (exigência estrutural sem contorno — ex:
+tabela wide-column sem partition key).
+
+### Strategy Planner (`semantic/strategy_planner.py`)
+
+Decide COMO converter — `embed`/`reference`/`normalize`/`denormalize`/`projection`/
+`materialized_projection`/`schema_translation`/`repository_rewrite`/`query_rewrite`/
+`manual_review`/`blocked` — sempre registrando motivo, confiança, riscos, capacidades usadas e
+alternativas consideradas. Nunca decide sozinho quando o Capability Analyzer já bloqueou ou pediu
+revisão manual. Elasticsearch/OpenSearch são sempre `projection` (projeção complementar, nunca
+substituem o banco relacional de origem).
+
+### Parsers parciais (`semantic/parsers/`)
+
+Reconhecem um subconjunto REAL e testado de cada linguagem — nunca a gramática completa — e
+reportam o resto como `unrecognized`, nunca adivinham:
+
+| Parser | Reconhece | Não reconhece (fica `unrecognized`) |
+|---|---|---|
+| `mongo_query.py` | `find`/`aggregate` com estágios comuns (`$match`, `$group`, `$lookup`, `$facet`, ...) | Estágios/operadores fora da lista |
+| `cypher.py` | `MATCH`/`MERGE`/`CREATE`/`DELETE`/`DETACH DELETE`/`SET`/`REMOVE`/`RETURN`/`shortestPath()` | `WITH`/`UNWIND`/`CALL` encadeados |
+| `cql.py` | `CREATE TABLE` com `PRIMARY KEY ((partition), clustering)`, `SELECT ... WHERE`, `TTL`, `CONSISTENCY` | `FROZEN`, UDT, coleções aninhadas complexas |
+| `elasticsearch_dsl.py` | `query`/`aggs`/`highlight`/`knn` (match/term/bool/range/wildcard/...) | Tipos de query fora da lista |
+
+### Renderers/projetores reais (`automation/*_target.py`)
+
+Cada um pega o MESMO `UniversalBlueprint` que MongoDB já usava e gera saída real, testável sem
+rede — nunca uma simulação com conexão de verdade (isso exigiria driver + servidor de cada banco,
+fora de escopo desta versão):
+
+- `graph_target.py`: Cypher real (constraint de unicidade por PK, índice por FK, relacionamento
+  tipado documentado — não aplicado automaticamente, já que aresta é dado, não schema).
+- `wide_column_target.py`: CQL real — **bloqueia** (não inventa) tabela sem partition key.
+- `search_target.py`: mapping JSON real (Elasticsearch/OpenSearch) — campo texto ganha sub-campo
+  `keyword` pra agregação/ordenação, igual ao padrão do próprio Elastic.
+- `key_value_target.py`: schema-as-code pro Redis (Redis não tem DDL) — heurística de nome decide
+  `hash`/`sorted_set`/`stream`/etc, sempre marcado `manual_review` (nunca aplicado sozinho).
+
+### Matriz de capacidades honesta
+
+| Nível | O que precisa existir |
+|---|---|
+| `analyze_only` | Detecção de driver/import, nada mais. |
+| `blueprint_only` | + blueprint semântico genérico (via `automation/planner.py`). |
+| `partial` | + parser semântico (parcial) + Semantic IR + Capability Analyzer + Strategy Planner + renderer/projetor real + testes + documentação — falta só validação contra servidor real. |
+| `rewrite_supported` | + validação real (round-trip contra um driver/servidor de verdade). |
+| `migration_supported` | + migração real de schema e dados, com validação de contagem/checksum. |
+| `fully_supported` | Tudo acima, testado ponta a ponta pelo `eject` completo. |
+
+| Banco | Nível | O que falta pro próximo nível |
+|---|---|---|
+| SQLite, PostgreSQL, MySQL/MariaDB | `fully_supported` | — |
+| DuckDB, Snowflake | `migration_supported` | Passar pelo fluxo `eject` orquestrado completo (analyze->apply->migrate->validate->finalize). |
+| MongoDB | `rewrite_supported` | Migração real de dados + apply de produção. |
+| SQL Server, Oracle, DB2, BigQuery, Redshift, Redis, Neo4j, Cassandra, ScyllaDB, Elasticsearch, OpenSearch, CouchDB, Firestore, DynamoDB, JanusGraph | `partial` | Driver de conexão real + validação contra servidor real (round-trip). |
+
+O DBBridge nunca afirma "suporta Neo4j" só porque gera Cypher — o nível declarado em
+`refactor/capabilities.py` é sempre a verdade mais conservadora entre todas as camadas.
+
+### IA recebe contexto estruturado, nunca só texto
+
+`refactor/ai_rewrite.py::AIRewriteRequest` carrega `semantic_operation`, `capability_verdict` e
+`strategy_decision` (além do span/framework/driver/objetivo/limitações já existentes) — a IA nunca
+vê só o texto da query. Se o Capability Analyzer já marcou a operação como `blocked`, a resposta da
+IA é rejeitada automaticamente antes mesmo de ser validada por schema: a IA nunca pode "inventar"
+uma capacidade que o banco-alvo comprovadamente não tem.
+
+### Relatórios (`semantic/reports.py`)
+
+`render_all_reports(entries, databases=[...])` gera os 7 relatórios a partir de uma lista de
+`SemanticAnalysisEntry` (operação + veredito + decisão): `semantic-analysis.md`,
+`capabilities-report.md`, `planner-report.md`, `unsupported-features.md`, `manual-review.md`,
+`risk-analysis.md`, `strategy-selection.md`.
+
+## DBBridge Cloud (`dbbridge/server/`)
+
+Backend SaaS opcional — auth, multi-tenant, quotas e billing pra hospedar o DBBridge como serviço.
+Instalação normal (`pip install dbbridgekit`) NUNCA precisa de FastAPI; só quem instala o extra
+(`pip install dbbridgekit[server]`) ganha `fastapi`/`uvicorn`/`bcrypt`/`pyjwt`/`httpx`/
+`email-validator`. Isolamento verificado de duas formas: nenhum arquivo fora de `dbbridge/server/`
+importa `fastapi`, e `import dbbridge`/`dbbridge.cli` funcionam simulando o pacote ausente do
+`sys.path`. A direção de import é sempre servidor -> core, nunca o contrário.
+
+```bash
+uvicorn dbbridge.server.app:app --reload   # requer dbbridgekit[server]
+```
+
+### Camadas
+
+```text
+API (dbbridge/server/api/) -> Service (services/) -> Repository (repositories/) -> Storage
+```
+
+Endpoint nunca acessa o banco direto — sempre via `services/`, que por sua vez só fala com o banco
+através de `repositories/` (um módulo por tabela, único lugar que escreve SQL). O storage do
+próprio SaaS (tenants/usuários/uso/billing) reaproveita `compat.runtime.connect()` — o MESMO
+Compatibility Mode usado pelo resto do projeto — então roda em SQLite (padrão, zero setup),
+PostgreSQL ou MySQL via `DBBRIDGE_SERVER_DB_DIALECT`/`DBBRIDGE_SERVER_DB_DSN`, sem SQLAlchemy. O
+schema canônico (`database/schema.py`) é DDL SQLite comum, traduzido pro dialeto configurado pelo
+próprio `core.parser`/`core.renderer` do projeto (dogfooding).
+
+### Multi-tenancy e autenticação
+
+Um usuário por tenant nesta fase (arquitetura já preparada pra múltiplos usuários por tenant
+depois). `tenant_id` NUNCA é aceito do corpo da requisição — toda rota autenticada resolve
+`user -> tenant -> plan` a partir do token/API key validado (`middleware/dependencies.py::
+get_current_auth`), nunca do que o cliente afirma ser. Testado explicitamente: usuário do tenant A
+não enxerga dado do tenant B.
+
+- **Access token**: JWT curto (15 min por padrão, `DBBRIDGE_SERVER_ACCESS_TOKEN_TTL`), stateless —
+  verificado sem consultar o banco a cada requisição.
+- **Refresh token**: opaco, hasheado (SHA-256, já é alta entropia — não precisa de bcrypt) e
+  guardado no banco — por isso é revogável e ROTACIONA a cada uso (reaproveitar um refresh token já
+  trocado é rejeitado). Isso é o que torna "blacklist" do access token dispensável: revogar o
+  refresh já impede renovação futura.
+- **Senha**: bcrypt, nunca comparação manual. `change-password` revoga TODAS as sessões (todos os
+  refresh tokens do usuário) automaticamente.
+- **Password reset**: `request` sempre responde 202 igual, exista ou não o e-mail — nunca revela
+  quais e-mails têm conta.
+- **API Keys**: hasheadas em repouso (nunca a chave crua), com nome/escopo/expiração/revogação/
+  último uso. Autenticação aceita `Authorization: Bearer <access_token>` OU `X-API-Key: <chave>`.
+
+### Billing (Asaas) e planos
+
+Billing é uma camada independente via `BillingProvider` (interface abstrata em
+`billing/provider.py`) — o resto do servidor nunca fala com Asaas/Stripe direto, só com essa
+interface. `AsaasProvider` é real (HTTP via `httpx`, autenticação por header `access_token`);
+`ManualProvider`/`FakeProvider` são funcionais (uso em teste/plano manual); `StripeProvider` é um
+stub documentado pra troca futura de provedor sem reescrever o resto do servidor.
+
+Planos (`repositories/plans.py::DEFAULT_PLANS` — Free/Developer/Professional/Enterprise, com
+`monthly_price_cents`/`included_ai_requests`/`included_analyses`/`included_uploads`/
+`rate_limit_per_minute`) vêm de tabela, nunca hardcoded no código de enforcement — mudar um limite é
+mudar uma linha de dado, não uma constante espalhada pelo código.
+
+Quota (`services/usage.py::check_quota`) é sempre calculada a partir do `tenant_id` resolvido pela
+autenticação e do plano já associado a esse tenant no banco — nunca de contagem enviada pelo
+cliente. Estourar quota vira HTTP 402 (`Payment Required`). Rate limit (`utils/rate_limit.py`,
+janela deslizante em memória — limitação real: não é compartilhado entre processos/workers, ver
+"Limitações" abaixo) é por tenant, configurável por plano (`rate_limit_per_minute`), e estourar vira
+HTTP 429.
+
+Webhook (`POST /v1/webhooks/asaas`) valida assinatura/token (comparação em tempo constante) antes
+de processar qualquer coisa, e é idempotente por `event_id` — reentrega do mesmo evento pelo Asaas
+nunca reprocessa (`repositories/webhooks.py::already_processed`/`mark_processed`).
+
+### Endpoints implementados (Parte 1)
+
+| Rota | Auth | Descrição |
+|---|---|---|
+| `POST /v1/signup` | — | Cria tenant + usuário, devolve par de tokens |
+| `POST /v1/login` | — | Devolve par de tokens |
+| `POST /v1/refresh` | refresh token | Rotaciona o refresh token, devolve novo par |
+| `POST /v1/logout` | — | Revoga o refresh token informado |
+| `GET /v1/me` | Bearer/API key | Dados do usuário/tenant/plano autenticado |
+| `POST /v1/change-password` | Bearer/API key | Troca senha, revoga todas as sessões |
+| `POST /v1/password-reset/request` | — | Sempre 202, nunca revela se o e-mail existe |
+| `POST /v1/password-reset/confirm` | — | Consome token de reset, define nova senha |
+| `GET /v1/usage` | Bearer/API key | Uso do período atual por métrica vs. limite do plano |
+| `GET /v1/plans` | — | Catálogo de planos disponíveis |
+| `GET /v1/targets` | Bearer/API key | Reaproveita `refactor/registry.py` — mesma matriz de suporte do `eject`, nunca duplicada |
+| `POST /v1/api-keys` | Bearer/API key | Cria API key (chave crua só aparece nesta resposta) |
+| `GET /v1/api-keys` | Bearer/API key | Lista API keys do tenant (sem a chave crua) |
+| `DELETE /v1/api-keys/{id}` | Bearer/API key | Revoga API key |
+| `POST /v1/webhooks/asaas` | token do provedor | Recebe eventos de assinatura/pagamento |
+
+Esta tabela é só a Parte 1 (auth/billing/webhook). Área administrativa, upload/análise de
+projeto, exports e storage S3 foram todos implementados na Parte 2 — ver
+"DBBridge Cloud — Aplicação Completa (Parte 2)" mais abaixo.
+
+### Segurança e observabilidade
+
+Logging estruturado em JSON (`telemetry/logging.py`) mascara senha/token/API key/cookie/
+`authorization` antes de logar — reaproveita `automation/hybrid.py::sanitize_text` (o mesmo
+mascaramento já usado antes de mandar contexto pra IA). Erros nunca vazam traceback nem segredo —
+toda exceção conhecida (`api/errors.py::EXCEPTION_HANDLERS`) vira resposta padronizada com código
+próprio.
+
+### Limitações reais desta fase
+
+(Ver `docs/limitations.md` pra lista consolidada e sempre atual — inclui as itens abaixo mais
+gaps de SDK/deploy/estado do repositório.)
+
+- Rate limiter é em memória POR PADRÃO — não compartilhado entre múltiplos processos/workers
+  (rodar com `uvicorn --workers N > 1` divide, não soma, o limite real por tenant). Corrigível
+  configurando `DBBRIDGE_RATE_LIMITER_BACKEND=redis` (ver seção da Parte 2 abaixo). A fila de jobs
+  (`utils/jobs.py`) tem o mesmo problema por padrão, mas também tem backend Redis próprio
+  (`DBBRIDGE_JOB_QUEUE_BACKEND=redis`, mesmo `DBBRIDGE_REDIS_URL`) — os dois juntos tornam
+  `replicas > 1` seguro (ver seção "Fila de jobs com backend Redis real" abaixo).
+- Contador de uso (`repositories/usage.py`) faz `UPDATE` não-atômico sob concorrência muito alta
+  (leitura + escrita separadas) — aceitável no volume esperado desta fase, não validado sob carga.
+- `AsaasProvider.verify_webhook` usa o header `asaas-access-token` — **nome confirmado contra a
+  documentação oficial da Asaas** (docs.asaas.com/docs/receba-eventos-do-asaas-no-seu-endpoint-de-
+  webhook: "sempre valide o header: asaas-access-token"). A lógica de comparação (token configurado
+  == token recebido, tempo constante) está correta e testada com `FakeProvider`. Ainda não testado
+  contra um webhook REAL entregue pela Asaas (sem endpoint público exposto nesta sessão) — só a
+  lógica de validação foi confirmada, não o roundtrip de rede ponta a ponta.
+- `StripeProvider` é stub (interface implementada, sem chamada HTTP real).
+- Storage interno do servidor testado só contra SQLite nesta fase (Postgres/MySQL herdam o mesmo
+  `compat.runtime.connect()` já testado pelo resto do projeto, mas o schema `database/schema.py`
+  ainda não tem teste de integração dedicado rodando contra um Postgres/MySQL real).
+- Storage de EXPORTS tem `S3StorageBackend` real (ver seção da Parte 2 abaixo); upload/extração do
+  projeto pra análise continua sempre em disco local (o scanner do `eject` precisa de filesystem
+  real, não dá pra escanear direto de um object storage) — ver `services/projects.py`/
+  `ServerSettings.storage_root`.
+
+Upload, análise de projeto e área administrativa — apontados como "preparados mas não
+implementados" na Parte 1 — foram implementados de verdade na Parte 2 (ver abaixo).
+
+## DBBridge Cloud — Aplicação Completa (Parte 2)
+
+Continuação direta da seção acima: transforma o backend SaaS numa aplicação completa (frontend
+SPA + SDKs oficiais + sistema de jobs + exports + observabilidade), sem mover NENHUMA lógica do
+core pra aplicação — o princípio de isolamento core/servidor da Parte 1 se estende aqui como
+core/servidor/aplicação (a aplicação só fala com o servidor via API pública).
+
+### O que foi adicionado
+
+- **Projetos reais**: `POST /v1/projects` cria, `POST /v1/projects/{id}/upload` extrai com
+  segurança (`uploads/safe_extract.py`, já existia desde a Parte 1 mas não estava ligado a nenhum
+  endpoint — agora está), `POST /v1/projects/{id}/analyze` dispara a análise.
+- **Análise reaproveita 100% o `eject` da Parte 1**: `services/analyze.py` só chama
+  `refactor.ejector.eject_project(EjectConfig(analyze=True, dry_run=True))` — mesmo pipeline
+  scanner → Semantic IR → Capability Analyzer → Strategy Planner já testado, sem reimplementação.
+  `EjectResult.to_dict()` ganhou o campo `patches_planned` (estava faltando — mudança aditiva, não
+  quebra nenhum consumidor existente) pra expor as transformações de código planejadas.
+- **Jobs, com despacho distribuído opcional** (`utils/jobs.py`, extra `dbbridgekit[redis]`):
+  execução sempre num `ThreadPoolExecutor` local (progresso, cancelamento cooperativo via
+  `ctx.raise_if_cancelled()`), mas o DESPACHO agora é uma interface própria (`JobQueueBackend`) —
+  `LocalJobQueueBackend` (padrão, `queue.Queue` em memória, comportamento idêntico ao de antes) ou
+  `RedisJobQueueBackend` (real, `LPUSH`/`BRPOP` — atômico, cada item vai pra UM SÓ consumidor
+  mesmo com várias réplicas competindo). Como uma closure Python não atravessa o Redis, só
+  `(job_id, kind, params)` trafega pela fila — o trabalho é reconstruído no despacho via o MESMO
+  registro `kind -> construtor` que já existia pra `retry_job`. Escolhido via
+  `DBBRIDGE_JOB_QUEUE_BACKEND=memory|redis`. Testado com `fakeredis`, incluindo um teste que prova
+  a garantia central: um job criado numa "réplica" (sem dispatcher próprio competindo) é executado
+  por um `JobRunner` completamente diferente. Bug real corrigido durante os testes: o loop de
+  despacho não tratava falha ao submeter pro `ThreadPoolExecutor` — um item já desenfileirado
+  (via `BRPOP`) que falhasse ao despachar ficava `queued` pra sempre, nunca reportado como
+  perdido; agora qualquer falha no despacho marca o job `failed` explicitamente.
+- **Rate limiter com backend Redis opcional** (`utils/rate_limit.py`, mesmo extra): `RateLimiter`
+  (interface) + `InMemoryRateLimiter` (padrão) + `RedisRateLimiter` (real — sorted set por chave,
+  padrão "adiciona → limpa → conta → desfaz se estourou" num pipeline transacional). Escolhido via
+  `DBBRIDGE_RATE_LIMITER_BACKEND=memory|redis` + `DBBRIDGE_REDIS_URL` (mesma variável usada pela
+  fila de jobs). Testado com `fakeredis`, incluindo um teste que simula duas réplicas (dois
+  objetos `RedisRateLimiter` apontando pro mesmo Redis) disputando o mesmo contador.
+- **Exports reais** (`services/exports.py`): json/markdown/html/pdf — PDF via `fpdf2` (puro
+  Python, sem dependência de sistema), HTML com escape correto, markdown com bloco de código.
+- **MFA real** (`security/mfa.py`, TOTP/RFC 6238 via `pyotp`): setup gera segredo pendente, só
+  habilita após confirmar um código válido, desabilitar exige senha atual, `login()` exige o
+  código quando habilitado (`MfaRequiredError`, resposta HTTP distinguível
+  `{"error": {"code": "mfa_required", "mfa_required": true}}`).
+- **Sessões ativas**: `GET/DELETE /v1/sessions` sobre os refresh tokens não revogados/não
+  expirados do usuário. Limite de sessões simultâneas (revoga a mais antiga além do limite) e
+  bloqueio de força bruta no login (N tentativas falhas → lockout temporário) adicionados em
+  `services/auth.py`.
+- **Administração** (`api/admin.py`, `services/admin.py`): leitura cross-tenant de tenants/
+  usuários/projetos/API keys/auditoria/webhooks, atrás de `require_admin` (`role == "admin"`) —
+  mais `PATCH /v1/admin/users/{id}/role` (um admin já existente promove/rebaixa outro usuário,
+  nunca a si mesmo) e `POST /v1/admin/bootstrap` (`api/admin_bootstrap.py`, router SEPARADO SEM
+  `require_admin` — cria o PRIMEIRO admin publicamente, protegido só por
+  `DBBRIDGE_ADMIN_BOOTSTRAP_TOKEN`; sem essa variável configurada, o endpoint sempre rejeita —
+  nunca promove ninguém por acidente nem tem um token padrão inseguro).
+- **Observabilidade real**: `/readyz` confere conexão com o storage, `/v1/metrics` expõe contadores
+  no formato texto do Prometheus (escrito à mão, sem depender de `prometheus_client`), `/v1/version`
+  devolve versão + tempo de atividade.
+- **Notificações**: `notifications/channel.py` define `NotificationChannel`. `ConsoleChannel`
+  (log estruturado) e **`EmailChannel`** (SMTP real via `smtplib`/`email.message` da stdlib —
+  nenhuma dependência nova) são os dois canais FUNCIONAIS. `get_notification_channels(settings)`
+  devolve `EmailChannel` de verdade quando `DBBRIDGE_SMTP_HOST`/`DBBRIDGE_SMTP_FROM` estão
+  configurados; sem isso, continua `NoopChannel` (mesmo comportamento de antes). Falha de SMTP
+  (`OSError`/`smtplib.SMTPException`) NUNCA levanta — `send()` só devolve `False` e loga
+  estruturado, pelo mesmo contrato polimórfico dos outros canais (`bool`, nunca exceção). Primeiro
+  gatilho real: `POST /v1/password-reset/request` monta o link
+  `{public_frontend_url}/reset-password?token=...` e manda pelo canal `email` — antes disso o
+  endpoint só gerava o token e descartava (reset de senha nunca chegava no usuário de verdade).
+  Slack/Discord/Teams continuam `NoopChannel` (aceitam a interface, sem integração real ainda —
+  trocar depois é só implementar `NotificationChannel`, mesmo padrão do `BillingProvider`).
+- **Storage de artefatos desacoplado** (`dbbridge/server/storage/`, extra opcional
+  `dbbridgekit[s3]`): `StorageBackend` define a interface (`save_bytes`/`read_bytes`/`delete`/
+  `exists`), mesmo padrão do `BillingProvider`/`NotificationChannel`. `LocalStorageBackend` (disco,
+  padrão) e `S3StorageBackend` (real, `boto3` importado preguiçosamente só quando instanciado —
+  nunca exige o extra `[s3]` sem uso, mesmo padrão de `automation/mongodb.py` com `pymongo`;
+  aceita `s3_endpoint_url` pra qualquer S3-compatível, tipo MinIO/Cloudflare R2). Escolhido via
+  `DBBRIDGE_STORAGE_BACKEND=local|s3`. Escopo é SÓ os exports gerados sob demanda
+  (`services/exports.py`) — os relatórios do `eject` (scanner precisa de filesystem real) sempre
+  ficam em disco local, nunca movidos pra esta camada. `ProjectArtifact.storage_path` de um export
+  guarda a CHAVE do backend (`{tenant}/{project}/exports/{arquivo}`), não mais um caminho absoluto
+  — mudança transparente pro resto do sistema, já que sempre foi um campo opaco. Testado com
+  `moto` (mock completo de S3 em processo, nunca AWS de verdade), incluindo um fluxo E2E via API
+  com o backend S3 ativo (upload → análise → export → download, tudo passando pelo bucket
+  mockado).
+- **Headers de segurança + métricas** em toda resposta (`middleware/security_headers.py`): CSP
+  restritivo, `X-Frame-Options`, `nosniff`, `Referrer-Policy`.
+
+### SDKs oficiais
+
+- **Python** (`dbbridge/client/`, extra `dbbridgekit[client]`): `DBBridgeCloudClient`, cobre toda
+  a API pública, erro tipado (`DBBridgeCloudError`). Testado contra um servidor uvicorn real
+  rodando numa thread de fundo (não `TestClient`/ASGI — um cliente HTTP de verdade, testado sobre
+  rede real).
+- **TypeScript/JavaScript** (`sdk/typescript/`, pacote `@dbbridgekit/client`): mesma cobertura,
+  `fetch` nativo (zero dependência de runtime), roda em Node 18+ e no browser. Testado com
+  `node:test` contra um servidor Python real (subprocesso), incluindo upload via um `.tar.gz`
+  construído à mão (formato USTAR + `node:zlib`) — sem depender de nenhuma lib de arquivamento de
+  terceiro. **Bug real encontrado e corrigido durante os testes**: o cliente capturava a
+  referência de `fetch` no CONSTRUTOR em vez de resolver dinamicamente a cada chamada — isso
+  quebrava silenciosamente qualquer mock/monkey-patch de `fetch` feito DEPOIS de construir o
+  cliente (o padrão universal de teste em JS), incluindo os próprios testes do frontend. Corrigido
+  pra resolver `this.fetchOverride ?? globalThis.fetch` no momento da chamada.
+- **Go** (`sdk/go/`, módulo `github.com/tvost2/dbbridgekit/sdk/go`): mesma cobertura completa (auth/
+  MFA/sessões/planos/uso/API keys/targets/compare/projetos/upload/connect-schema/analyze/
+  recommend-target/blueprint/benchmark/reports/exports/jobs/history/dashboard/settings/admin) —
+  cliente idiomático (`context.Context` em toda chamada, `Option` funcional pro construtor, erro
+  tipado `*dbbridge.APIError`), zero dependência externa (`net/http`+`encoding/json` da stdlib
+  cobrem tudo, incluindo upload multipart via `mime/multipart`). Testado com `go test` contra o
+  MESMO script de servidor real compartilhado com o SDK TypeScript (`sdk/run_test_server.py`,
+  reaproveitado em vez de duplicado) — cobre signup/login/erro tipado/pipeline completo (upload→
+  blueprint→benchmark→reports→export/download)/compare/targets/logout.
+- **Java** (`sdk/java/`, Maven `com.dbbridgekit:dbbridge-client`, Java 17): mesma cobertura completa
+  — `java.net.http.HttpClient` da JDK (nenhum framework HTTP de terceiro) + Jackson só pra JSON,
+  builder idiomático, records pros parâmetros compostos, exceção tipada `DBBridgeApiException`.
+  Testado com `mvn test` (JUnit 5) contra o mesmo `sdk/run_test_server.py` compartilhado. **Dois
+  bugs reais encontrados durante os testes**: `ProcessBuilder("python", ...)` resolvia pro stub do
+  App Execution Alias da Microsoft Store no Windows em vez do Python real (travava sem exceção
+  nenhuma — corrigido usando `"py"`); e `HttpClient` tentava negociar HTTP/2 (h2c) por padrão
+  mesmo em texto plano, e o uvicorn/h11 do servidor não negociava isso (toda requisição vinha
+  `400 Invalid HTTP request received.` — corrigido fixando `HttpClient.Version.HTTP_1_1`
+  explicitamente).
+- **C#/.NET** (`sdk/csharp/DBBridgeKit.Client/`, .NET 8): mesma cobertura completa — `HttpClient` +
+  `System.Text.Json` da BCL (nenhuma dependência de terceiro), toda chamada `async`/`Task` com
+  `CancellationToken` opcional, `record`s C# com valores default nativos pros parâmetros
+  compostos, exceção tipada `DBBridgeApiException`. Conversor JSON dedicado
+  (`ObjectToInferredTypesConverter`) faz `object` desserializar pra tipos CLR nativos em vez de
+  `JsonElement` cru, igualando a ergonomia dos outros SDKs. Testado com `dotnet test` (xUnit)
+  contra o mesmo `sdk/run_test_server.py` compartilhado. **Bug real encontrado durante os
+  testes**: `WaitForServer()` só capturava `HttpRequestException`, mas o timeout do `HttpClient`
+  lança `TaskCanceledException` — sem capturar isso também, uma tentativa lenta sob carga do
+  sistema abortava o loop de retry inteiro na primeira tentativa em vez de repetir por ~20s.
+- **Rust** (`sdk/rust/`, crate `dbbridgekit-client`): mesma cobertura completa — `reqwest` (async)
+  + `serde`/`serde_json`, sem mais nada. Campos de struct em snake_case já batem com o JSON da API
+  nativamente (nenhuma renomeação necessária, diferente de Go/Java/C#), erro tipado via enum
+  (`ClientError::Api`/`Request`/`Json`), `serde_json::Value` como o dict genérico. Testado com
+  `cargo test` (7 testes) contra o mesmo `sdk/run_test_server.py` compartilhado, usando um guard
+  RAII (`impl Drop`) pra sempre matar o processo Python spawnado mesmo se um teste sofrer panic.
+  `cargo fmt`/`cargo clippy --all-targets` limpos. Toolchain GNU (não MSVC — o linker MSVC
+  verdadeiro não estava disponível neste ambiente) via WinLibs MinGW-w64. **Três bugs reais
+  encontrados durante os testes**: `cargo test` roda testes em paralelo por padrão, e 7 servidores
+  Python simultâneos sobrecarregaram o sistema o bastante pra alguns não responderem a tempo —
+  corrigido serializando com `tokio::sync::Mutex`; o launcher `"py"` já tinha saído sozinho quando
+  `Drop` rodava, deixando `taskkill /T` incapaz de achar a árvore e o servidor de verdade órfão —
+  corrigido matando pelo PID que está de fato escutando na porta (via `netstat`), não pelo PID do
+  launcher; e `clippy` pegou o `MutexGuard` do fix anterior sendo mantido através de `.await`
+  (`std::sync::Mutex` não é seguro pra isso) — trocado por `tokio::sync::Mutex`.
+- **Todos os 6 SDKs** (Python/TypeScript/Go/Java/C#/Rust) têm paridade total de método e são
+  testados de ponta a ponta contra o MESMO servidor real compartilhado (`sdk/run_test_server.py`
+  pros SDKs compilados; `TestClient`/servidor uvicorn em thread de fundo pro Python) — nunca contra
+  um mock, seguindo o mesmo princípio em toda a base.
+
+### Frontend (`dbbridge/app/frontend/`, React + Vite + TypeScript)
+
+SPA completa consumindo exclusivamente o SDK TypeScript (nunca fala HTTP cru, nunca importa nada
+de `dbbridge.server`): rotas protegidas, lazy loading por página, dark/light mode (CSS custom
+properties + `prefers-color-scheme` + toggle persistido), i18n leve (contexto próprio,
+dicionários pt-BR/en, sem dependência de terceiro), error boundary global, estados de
+loading/skeleton/empty reutilizáveis.
+
+Telas: Login (com desafio de MFA quando necessário)/Signup/Esqueci a senha/Redefinir senha,
+Perfil (trocar senha, configurar MFA, sessões ativas, API Keys), Painel (resumo agregado),
+Projetos (lista + criar), Detalhe do projeto (upload, disparar análise, 4 abas: Visão
+geral/Planejamento/Conversões/Relatórios — conversões mostram diff antes/depois de cada patch
+planejado, relatórios têm botão de export nos 4 formatos), Faturamento, Administração (tabelas
+genéricas por seção: tenants/usuários/projetos/auditoria), Configurações (preferências locais +
+configurações do tenant), Documentação (índice com links pros guias do repositório).
+
+**Limitação honesta de verificação**: não há navegador real disponível neste ambiente de execução
+pra um clique-e-veja de ponta a ponta. A verificação real feita foi: (1) `npm run build` completo
+sem erros (TypeScript estrito + Vite), com code-splitting confirmado por página; (2) build servido
+estaticamente via `vite preview` e checado por HTTP; (3) testes automatizados via jsdom
+(`@testing-library/react` + `vitest`) cobrindo montagem da app, roteamento, proteção de rota, e um
+fluxo de login completo contra uma API mockada (foi esse teste que expôs o bug de captura de
+`fetch` do SDK, descrito acima). Recomenda-se um smoke test manual em navegador real antes de
+expor a um usuário de verdade.
+
+### Deploy
+
+`Dockerfile` (backend) + `dbbridge/app/frontend/Dockerfile` (frontend, multi-stage Node→Nginx) +
+`docker-compose.yml` (orquestra os dois) + `deploy/k8s/` (Deployment/Service/PVC/ConfigMap/Secret/
+Ingress) + `deploy/helm/dbbridge-cloud/` (chart parametrizado equivalente). YAML validado
+sintaticamente com `PyYAML`; **não executado** nesta sessão (sem Docker/kubectl/helm instalados
+neste ambiente) — ver `docs/deployment-guide.md`. `replicas: 1` continua o padrão dos manifests
+por cautela (nunca testado contra um cluster real), mas com
+`DBBRIDGE_RATE_LIMITER_BACKEND=redis` E `DBBRIDGE_JOB_QUEUE_BACKEND=redis` configurados, os DOIS
+subsistemas que antes travavam `replicas > 1` (rate limiter e fila de jobs) já suportam múltiplas
+réplicas de verdade — subir `replicas` com essas duas variáveis configuradas é seguro pela
+arquitetura, mesmo sem validação contra um cluster real ainda.
+
 ## Cobertura de testes
 
-99% de cobertura total (167 testes, `pytest --cov=dbbridge --cov-report=term-missing`). As linhas
-não cobertas são código genuinamente inalcançável em uso normal, não lacunas de teste evitadas:
+550+ testes (554 coletados; 537 passando, 13 pulados quando Postgres/MongoDB/MySQL reais ou o
+extra opcional `dbbridgekit[server]` não estão configurados/instalados, 88% de cobertura —
+`pytest --cov=dbbridge --cov-report=term-missing`). Numa execução puxada durante um episódio de
+disco cheio nesta máquina, 4 testes falharam por causa disso especificamente (3 com erro literal
+`"No space left on device"` vindo do próprio servidor MySQL local tentando escrever `.frm`, 1 por
+contenção de recursos numa suite paralela grande) — confirmado ambiental, não regressão: os 4
+passam isolados/com disco normal. Isso inclui os 28 testes novos de projetos/upload/análise
+assíncrona/jobs/exports/MFA/sessões/admin/observabilidade (`tests/test_server_part2.py`), os 4 do
+SDK Python contra servidor real (`tests/test_client_sdk.py`), os 22 do `server` da Parte 1 (auth
+completo, isolamento de tenant, API keys, planos/uso, quota, webhook, erros) e os 120+ testes do
+`eject` (registro de capacidades, scanner AST/regex, planner, patches/rollback, `ai_rewrite`,
+inferência reversa, matriz SQL↔SQL/SQL↔NoSQL/NoSQL→SQL e
+um fluxo E2E completo analyze→apply→finalize→rollback). A tradução de erro
+(sqlite/postgres/mysql/mongodb) tem suite dedicada em `tests/test_errors.py`, testada com
+instâncias REAIS das exceções de cada driver (não mocks) sempre que possível. As linhas não
+cobertas do resto do pacote são código genuinamente inalcançável em uso normal, não lacunas de
+teste evitadas:
 
 - `core/parser.py`/`core/renderer.py`: corpo do método abstrato (`DialectParser.parse`/
   `DialectRenderer.render_schema`) — nunca chamado diretamente, todo dialeto concreto sobrescreve.

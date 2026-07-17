@@ -2,7 +2,6 @@
 Nota: testes com servidor Snowflake real requerem credenciais de conta (não cobridos aqui).
 Estes testes validam: suporte básico, capabilities, placeholder style."""
 
-import pytest
 
 from dbbridge.compat.runtime import _PLACEHOLDER_STYLE, _SUPPORTED_TARGETS
 from dbbridge.dialects.snowflake import SnowflakeParser, SnowflakeRenderer
