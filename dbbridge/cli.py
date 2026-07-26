@@ -1,4 +1,4 @@
-"""CLI: dbbridge auto|scan|report|translate|plan|execute-plan|patch|apply|migrate-data|validate|rollback|doctor."""
+"""CLI: dbbridge scan|report|translate|plan|advise|simulate|targets|billing-plan|execute-plan|patch|apply|migrate-data|validate|rollback|doctor|dialects."""
 
 from __future__ import annotations
 
@@ -14,6 +14,22 @@ from .core.renderer import available_renderers
 from .migration.rollback import rollback_code_changes
 from .reports.report import render_report
 from .scanner.scanner import scan_project
+
+
+def _open_source_connection(source_dialect: str, dsn: str):
+    """`migrate-data`/`validate` sempre abrem a conexão ORIGEM via `compat.runtime.connect(source,
+    source, dsn)` — mesmo dialeto nos dois lados, só pra reaproveitar o dispatch-por-driver de
+    `connect()`. DBF não é um driver "AO VIVO" (é leitura de arquivo estático) nem pode ser ALVO de
+    Compatibility Mode (não tem writer) — por isso não entra em `_SUPPORTED_TARGETS`, e ganha este
+    desvio explícito em vez de forçar um encaixe artificial no dispatch genérico."""
+    if source_dialect == "dbf":
+        from .dialects.dbf import open_dbf_source
+
+        return open_dbf_source(dsn)
+
+    from .compat.runtime import connect as db_connect
+
+    return db_connect(source_dialect, source_dialect, dsn)
 
 
 def _add_common(p: argparse.ArgumentParser):
@@ -88,40 +104,12 @@ def main(argv=None):
     p_execute_plan.add_argument("sql_file")
     p_execute_plan.add_argument("--apply-schema", action="store_true", help="Aplica DDL no destino; sem isso e dry-run")
     p_execute_plan.add_argument("--target-dsn", default=None, help="DSN/caminho do destino para --apply-schema")
+    p_execute_plan.add_argument(
+        "--source-dsn", default=None, help="DSN/caminho da origem; com --tables, migra e valida os dados tambem"
+    )
+    p_execute_plan.add_argument("--tables", nargs="+", default=None, help="Tabelas para migrar/validar dados")
     p_execute_plan.add_argument("--allow-review-required", action="store_true")
     p_execute_plan.add_argument("--json", action="store_true")
-
-    p_auto = sub.add_parser(
-        "auto", help="Planeja, aplica schema, migra dados e valida no maximo possivel automaticamente"
-    )
-    p_auto.add_argument("--from", dest="source", required=True, choices=available_parsers(), help="Dialeto de origem")
-    p_auto.add_argument("--to", dest="target", required=True, help="Dialeto ou stack de destino")
-    p_auto.add_argument("--target-model", choices=model_choices, default="auto")
-    p_auto.add_argument("sql_file")
-    p_auto.add_argument("--source-dsn", default=None, help="DSN/caminho da origem para migrar dados")
-    p_auto.add_argument("--target-dsn", default=None, help="DSN/caminho do destino; se omitido, faz dry-run")
-    p_auto.add_argument("--tables", nargs="+", default=None, help="Tabelas para migrar/validar dados")
-    p_auto.add_argument("--code-path", default=None, help="Projeto Python para analisar/adaptar chamadas SQL")
-    p_auto.add_argument("--ai", action="store_true", help="Usa OpenAI para sugerir resolucao dos conflitos detectados")
-    p_auto.add_argument(
-        "--ai-conciliation",
-        action="store_true",
-        help="Concilia decisoes por entidade com IA (embed/reference, particionamento); conflito com regra "
-        "deterministica fica bloqueado para revisao, nunca resolvido sozinho",
-    )
-    p_auto.add_argument("--ai-endpoint", default=None, help="Endpoint do seu backend de IA (recomendado para clientes)")
-    p_auto.add_argument("--client-token", default=None, help="Token proprio do cliente para chamar seu backend")
-    p_auto.add_argument("--authorize-code", action="store_true", help="Autoriza aplicar codemods seguros no codigo")
-    p_auto.add_argument(
-        "--mongo-target-uri",
-        default=None,
-        help="Se --to mongodb: roda simulacao real (PyMongo) nessa URI em vez de so gerar o blueprint",
-    )
-    p_auto.add_argument("--mongo-temporary-database", default="dbbridge_simulation")
-    p_auto.add_argument("--mongo-environment", default="development")
-    p_auto.add_argument("--mongo-confirm-production", action="store_true")
-    p_auto.add_argument("--mongo-keep-simulation", action="store_true")
-    p_auto.add_argument("--json", action="store_true")
 
     p_patch = sub.add_parser("patch", help="Gera o plano de mudanças de código SEM escrever nada (dry-run)")
     _add_common(p_patch)
@@ -154,45 +142,6 @@ def main(argv=None):
     sub.add_parser("doctor", help="Diagnóstico rápido: dialetos disponíveis, drivers instalados")
     sub.add_parser("dialects", help="Lista os dialetos com parser/renderer disponíveis")
 
-    for eject_name in ("eject", "refactor"):
-        p_eject = sub.add_parser(
-            eject_name,
-            help="Converte definitivamente um projeto pra usar so o banco-alvo, sem DBBridge em runtime depois",
-        )
-        p_eject.add_argument("path")
-        p_eject.add_argument("--target", required=True, help="Banco-alvo (ver `dbbridge targets`/registro do eject)")
-        p_eject.add_argument(
-            "--style",
-            choices=["native-driver", "orm", "repository", "preserve-current-style"],
-            default="preserve-current-style",
-        )
-        p_eject.add_argument("--schema-file", default=None, help="Arquivo .sql com o DDL de origem, se a origem for SQL")
-        p_eject.add_argument("--source-dialect", choices=available_parsers(), default=None)
-        p_eject.add_argument("--analyze", action="store_true")
-        p_eject.add_argument("--dry-run", action="store_true")
-        p_eject.add_argument("--apply", action="store_true")
-        p_eject.add_argument("--migrate", action="store_true")
-        p_eject.add_argument("--validate", action="store_true")
-        p_eject.add_argument("--finalize", action="store_true")
-        p_eject.add_argument("--rollback", action="store_true", help="Reverte a ultima rodada de --apply/--finalize")
-        p_eject.add_argument("--ai-conciliation", action="store_true")
-        p_eject.add_argument("--ai-endpoint", default=None)
-        p_eject.add_argument("--client-token", default=None)
-        p_eject.add_argument(
-            "--min-confidence",
-            choices=["deterministic", "high", "medium", "low", "manual", "blocked"],
-            default="high",
-        )
-        p_eject.add_argument("--allow-medium-confidence", action="store_true")
-        p_eject.add_argument("--confirm-production", action="store_true")
-        p_eject.add_argument("--allow-host", action="append", default=[], dest="allow_hosts")
-        p_eject.add_argument("--backup-confirmed", action="store_true")
-        p_eject.add_argument("--source-dsn", default=None)
-        p_eject.add_argument("--target-dsn", default=None)
-        p_eject.add_argument("--tables", nargs="+", default=None)
-        p_eject.add_argument("--report-format", choices=["json", "markdown", "text"], default="text")
-        p_eject.add_argument("--output", default=None, help="Diretorio pra relatorios (default: <path>/.dbbridge)")
-
     args = parser.parse_args(argv)
 
     if args.command == "scan":
@@ -215,7 +164,8 @@ def main(argv=None):
             print(text)
 
     elif args.command == "translate":
-        sql = Path(args.sql_file).read_text(encoding="utf-8-sig")
+        # dbf não tem DDL texto pra ler — o parser trata `sql_file` como CAMINHO (ver dialects/dbf.py).
+        sql = args.sql_file if args.source == "dbf" else Path(args.sql_file).read_text(encoding="utf-8-sig")
         result = translate_ir(sql, args.source, args.target)
         if args.out:
             Path(args.out).write_text(result.sql, encoding="utf-8")
@@ -236,7 +186,7 @@ def main(argv=None):
         from .automation.hybrid import merge_plan_with_ai, request_ai_advice
         from .automation.planner import plan_schema_transition
 
-        sql = Path(args.sql_file).read_text(encoding="utf-8-sig")
+        sql = args.sql_file if args.source == "dbf" else Path(args.sql_file).read_text(encoding="utf-8-sig")
         plan = plan_schema_transition(sql, args.source, args.target, args.target_model)
         payload = plan
         if args.ai:
@@ -338,7 +288,12 @@ def main(argv=None):
         from .automation.executor import execute_transition_plan
         from .automation.planner import plan_schema_transition
 
-        sql = Path(args.sql_file).read_text(encoding="utf-8-sig")
+        if args.tables and not args.source_dsn:
+            parser.error("--source-dsn e obrigatorio com --tables")
+        if args.source_dsn and not args.apply_schema:
+            parser.error("--source-dsn exige --apply-schema (schema tem que existir no destino antes dos dados)")
+
+        sql = args.sql_file if args.source == "dbf" else Path(args.sql_file).read_text(encoding="utf-8-sig")
         plan = plan_schema_transition(sql, args.source, args.target, args.target_model)
         target_conn = None
         if args.apply_schema:
@@ -358,40 +313,25 @@ def main(argv=None):
                 f"DBBridge execute-plan ({args.source} -> {args.target})", result, fmt="json" if args.json else "text"
             )
         )
+
+        # Schema aplicado com sucesso + origem/tabelas informadas: migra os dados e valida na mesma
+        # chamada — sem isso, "prever -> aplicar -> migrar -> validar" exigiria 3 comandos separados
+        # (execute-plan, migrate-data, validate) pra um fluxo que devia ser simples de ponta a ponta.
+        if result.ok and args.source_dsn and args.tables:
+            from .migration.data_migration import migrate_data
+            from .migration.validator import validate
+
+            source_conn = _open_source_connection(args.source, args.source_dsn)
+            data_result = migrate_data(source_conn, target_conn, args.tables)
+            print(render_report("DBBridge migrate-data", data_result, fmt="json" if args.json else "text"))
+            validation = validate(source_conn, target_conn, {t: None for t in args.tables})
+            print(render_report("DBBridge validate", validation, fmt="json" if args.json else "text"))
+            source_conn.close()
+            if not data_result.all_counts_match or not validation.all_ok:
+                sys.exit(1)
+
         if target_conn is not None:
             target_conn.close()
-        if not result.ok:
-            sys.exit(1)
-
-    elif args.command == "auto":
-        from .automation.auto import auto_transition
-
-        sql = Path(args.sql_file).read_text(encoding="utf-8-sig")
-        result = auto_transition(
-            sql,
-            args.source,
-            args.target,
-            target_model=args.target_model,
-            source_dsn=args.source_dsn,
-            target_dsn=args.target_dsn,
-            tables=args.tables,
-            code_path=args.code_path,
-            use_ai=args.ai,
-            use_ai_conciliation=args.ai_conciliation,
-            ai_endpoint=args.ai_endpoint,
-            client_token=args.client_token,
-            authorize_code=args.authorize_code,
-            mongo_target_uri=args.mongo_target_uri,
-            mongo_temporary_database=args.mongo_temporary_database,
-            mongo_environment=args.mongo_environment,
-            mongo_confirm_production=args.mongo_confirm_production,
-            mongo_keep_simulation=args.mongo_keep_simulation,
-        )
-        print(
-            render_report(
-                f"DBBridge auto ({args.source} -> {args.target})", result, fmt="json" if args.json else "text"
-            )
-        )
         if not result.ok:
             sys.exit(1)
 
@@ -430,7 +370,7 @@ def main(argv=None):
         from .compat.runtime import connect as db_connect
         from .migration.data_migration import migrate_data
 
-        source_conn = db_connect(args.source, args.source, args.source_dsn)
+        source_conn = _open_source_connection(args.source, args.source_dsn)
         target_conn = db_connect(args.source, args.target, args.target_dsn)
         result = migrate_data(source_conn, target_conn, args.tables)
         print(render_report(f"DBBridge migrate-data ({args.source} -> {args.target})", result))
@@ -441,7 +381,7 @@ def main(argv=None):
         from .compat.runtime import connect as db_connect
         from .migration.validator import validate
 
-        source_conn = db_connect(args.source, args.source, args.source_dsn)
+        source_conn = _open_source_connection(args.source, args.source_dsn)
         target_conn = db_connect(args.source, args.target, args.target_dsn)
         report = validate(source_conn, target_conn, {t: None for t in args.tables})
         print(render_report(f"DBBridge validate ({args.source} -> {args.target})", report))
@@ -468,54 +408,6 @@ def main(argv=None):
     elif args.command == "dialects":
         print("Parsers disponíveis:", available_parsers())
         print("Renderers disponíveis:", available_renderers())
-
-    elif args.command in ("eject", "refactor"):
-        from .refactor.ejector import EjectConfig, eject_project
-        from .refactor.rollback import rollback_eject
-
-        if args.rollback:
-            result = rollback_eject(args.path)
-            print(
-                render_report(
-                    "DBBridge eject rollback", result, fmt="json" if args.report_format == "json" else "text"
-                )
-            )
-        else:
-            schema_sql = Path(args.schema_file).read_text(encoding="utf-8-sig") if args.schema_file else None
-            config = EjectConfig(
-                project_root=args.path,
-                target=args.target,
-                style=args.style,
-                source_schema_sql=schema_sql,
-                source_dialect=args.source_dialect,
-                analyze=args.analyze,
-                dry_run=args.dry_run,
-                apply=args.apply,
-                migrate=args.migrate,
-                validate=args.validate,
-                finalize=args.finalize,
-                ai_conciliation=args.ai_conciliation,
-                ai_endpoint=args.ai_endpoint,
-                client_token=args.client_token,
-                min_confidence=args.min_confidence,
-                allow_medium_confidence=args.allow_medium_confidence,
-                confirm_production=args.confirm_production,
-                allow_hosts=tuple(args.allow_hosts),
-                backup_confirmed=args.backup_confirmed,
-                source_dsn=args.source_dsn,
-                target_dsn=args.target_dsn,
-                tables=args.tables,
-            )
-            result = eject_project(config)
-            print(
-                render_report(
-                    f"DBBridge eject ({args.path} -> {args.target})",
-                    result,
-                    fmt="json" if args.report_format == "json" else "text",
-                )
-            )
-            if not result.ok:
-                sys.exit(1)
 
 
 if __name__ == "__main__":

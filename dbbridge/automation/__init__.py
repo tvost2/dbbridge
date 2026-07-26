@@ -1,6 +1,5 @@
 """Planejamento automatico de transicoes de stack."""
 
-from .auto import AutoTransitionResult, auto_transition
 from .advisor import MigrationReadinessReport, OpenAIMigrationAdvisor, ReadinessFinding, build_readiness_report
 from .billing import AutoModeBillingPlan, BillingTier, build_auto_mode_billing_plan
 from .blueprint import BlueprintDecision, UniversalBlueprint, blueprint_from_schema
@@ -36,7 +35,6 @@ from .targets import TargetProfile, get_target_profile, infer_data_model, known_
 __all__ = [
     "AIAdvice",
     "AIValidationError",
-    "AutoTransitionResult",
     "AutoModeBillingPlan",
     "BillingTier",
     "BlueprintDecision",
@@ -68,7 +66,6 @@ __all__ = [
     "TransitionExecutionResult",
     "UniversalBlueprint",
     "analyze_codebase",
-    "auto_transition",
     "blueprint_from_schema",
     "build_ai_payload",
     "build_auto_mode_billing_plan",

@@ -138,7 +138,14 @@ import re
 from ..core.ir import CheckConstraint, Column, ForeignKey, Schema, Table, UniqueConstraint, View
 from ..core.parser import DialectParser, ParseFinding, ParseResult, register_parser
 from ..core.renderer import DialectRenderer, RenderFinding, RenderResult, register_renderer
-from ..core.sql_lex import split_statements, split_top_level_commas, strip_outer_parens
+from ..core.sql_lex import (
+    parse_alter_table_add_column,
+    quote_identifier_if_reserved,
+    split_statements,
+    split_top_level_commas,
+    starts_with_ddl_keyword,
+    strip_outer_parens,
+)
 from ..core.types import Ambiguity, CanonicalType
 
 # Vocabulário BigQuery -> CanonicalType, MENOS NUMERIC/BIGNUMERIC/STRING/BYTES/GEOGRAPHY (precisam de
@@ -386,13 +393,13 @@ def _parse_table_body(
     for item in split_top_level_commas(body):
         stripped = item.strip()
         upper = stripped.upper()
-        if upper.startswith("PRIMARY KEY"):
+        if starts_with_ddl_keyword(upper, "PRIMARY KEY"):
             cols_txt = strip_outer_parens(_strip_not_enforced(stripped[len("PRIMARY KEY") :].strip()))
             for cname in (_strip_identifier(c) for c in cols_txt.split(",")):
                 col = next((c for c in columns if c.name == cname), None)
                 if col:
                     col.primary_key = True
-        elif upper.startswith("FOREIGN KEY") or _CONSTRAINT_FK_PREFIX_RE.match(upper):
+        elif starts_with_ddl_keyword(upper, "FOREIGN KEY") or _CONSTRAINT_FK_PREFIX_RE.match(upper):
             m = _TABLE_FK_RE.match(stripped)
             if m:
                 fk_name, cols_txt, ref_table, ref_cols_txt = m.groups()
@@ -408,14 +415,14 @@ def _parse_table_body(
                 )
             else:
                 findings.append(ParseFinding(Ambiguity.UNRECOGNIZED_DDL, stripped, "FOREIGN KEY não reconhecida."))
-        elif upper.startswith("UNIQUE"):
+        elif starts_with_ddl_keyword(upper, "UNIQUE"):
             # BigQuery não tem constraint UNIQUE na gramática (verificado, ver docstring do módulo) —
             # aceito na LEITURA por robustez/defensividade (pode vir de schema portado de outro
             # dialeto colado à mão), guardado normalmente na IR, mas o renderer NUNCA emite isso de
             # volta (ver BigQueryRenderer.render_schema) — sempre finding, nunca fabricado.
             cols_txt = strip_outer_parens(stripped[len("UNIQUE") :].strip())
             uniques.append(UniqueConstraint(name=None, columns=[_strip_identifier(c) for c in cols_txt.split(",")]))
-        elif upper.startswith("CHECK"):
+        elif starts_with_ddl_keyword(upper, "CHECK"):
             # Mesmo tratamento do UNIQUE: BigQuery não suporta CHECK (verificado) — aceito e guardado
             # na leitura, nunca renderizado de volta sem finding.
             expr = strip_outer_parens(stripped[len("CHECK") :].strip())
@@ -469,7 +476,27 @@ class BigQueryParser(DialectParser):
                 )
                 continue
 
+            alter_add = parse_alter_table_add_column(stmt)
+            if alter_add:
+                table_name, col_def = alter_add
+                table = schema.table(table_name)
+                if table is None:
+                    findings.append(
+                        ParseFinding(
+                            Ambiguity.UNRECOGNIZED_DDL,
+                            stmt,
+                            f"ALTER TABLE referencia tabela '{table_name}' não vista ainda.",
+                        )
+                    )
+                    continue
+                col, col_findings = _parse_column(col_def)
+                findings.extend(col_findings)
+                if col:
+                    table.columns.append(col)
+                continue
+
             m = _CREATE_VIEW_RE.match(stmt)
+
             if m:
                 schema.views.append(View(name=_strip_identifier(m.group(1)), query=m.group(2).strip()))
                 continue
@@ -543,6 +570,13 @@ def _numeric_type_sql(col: Column) -> str:
     return f"BIGNUMERIC({args})"
 
 
+def _q(name: str) -> str:
+    """Quota `name` com backtick SE colidir com palavra reservada — sem isso, BigQuery recusa a
+    coluna/tabela com erro de sintaxe real (mesmo bug real achado migrando o schema de produção da
+    SiteFactory, ver dialects/mysql.py)."""
+    return quote_identifier_if_reserved(name, "`")
+
+
 def _render_column(col: Column, is_single_pk: bool) -> str:
     if col.type == CanonicalType.VARCHAR:
         # VARCHAR sem length (ex: vindo de outro dialeto sem tamanho explícito) renderiza como
@@ -570,7 +604,7 @@ def _render_column(col: Column, is_single_pk: bool) -> str:
     else:
         type_sql = _CANONICAL_TO_BIGQUERY.get(col.type, "STRING")
 
-    parts = [col.name, type_sql]
+    parts = [_q(col.name), type_sql]
     if col.primary_key and is_single_pk:
         # NOT ENFORCED é obrigatório no destino (verificado, ver docstring do módulo) — sempre
         # emitido, nunca omitido, mesmo que o schema de origem não tivesse essa noção.
@@ -635,13 +669,13 @@ class BigQueryRenderer(DialectRenderer):
                     )
 
             if len(pk_cols) > 1:
-                lines.append(f"PRIMARY KEY ({','.join(pk_cols)}) NOT ENFORCED")
+                lines.append(f"PRIMARY KEY ({','.join(_q(c) for c in pk_cols)}) NOT ENFORCED")
 
             for fk in table.foreign_keys:
-                cols = ",".join(fk.columns)
-                ref_cols = ",".join(fk.ref_columns)
+                cols = ",".join(_q(c) for c in fk.columns)
+                ref_cols = ",".join(_q(c) for c in fk.ref_columns)
                 prefix = f"CONSTRAINT {fk.name} " if fk.name else ""
-                lines.append(f"{prefix}FOREIGN KEY({cols}) REFERENCES {fk.ref_table}({ref_cols}) NOT ENFORCED")
+                lines.append(f"{prefix}FOREIGN KEY({cols}) REFERENCES {_q(fk.ref_table)}({ref_cols}) NOT ENFORCED")
                 if fk.on_delete:
                     # Limitação real e definitiva do BigQuery: FK não tem cláusula ON DELETE NENHUMA
                     # (nem ON UPDATE, ver abaixo) — nunca fabricar uma cláusula que não existe na
@@ -690,7 +724,7 @@ class BigQueryRenderer(DialectRenderer):
 
             # Sempre CREATE TABLE puro: nunca OR REPLACE (destrutivo por padrão) nem IF NOT EXISTS
             # (ver docstring do módulo).
-            statements.append(f"CREATE TABLE {table.name} (\n  " + ",\n  ".join(lines) + "\n)")
+            statements.append(f"CREATE TABLE {_q(table.name)} (\n  " + ",\n  ".join(lines) + "\n)")
 
             for idx in table.indexes:
                 # BigQuery não tem índice secundário tradicional em NENHUMA forma (ver docstring do
@@ -713,7 +747,7 @@ class BigQueryRenderer(DialectRenderer):
         for view in schema.views:
             # Sempre CREATE OR REPLACE VIEW — idiomático e seguro (redefinir view não apaga dados,
             # diferente de OR REPLACE TABLE, ver docstring do módulo).
-            statements.append(f"CREATE OR REPLACE VIEW {view.name} AS {view.query}")
+            statements.append(f"CREATE OR REPLACE VIEW {_q(view.name)} AS {view.query}")
 
         for trigger in schema.triggers:
             findings.append(

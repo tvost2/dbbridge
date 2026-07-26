@@ -219,6 +219,14 @@ class Connection:
         # POSICIONAL na chamada, nao configuravel na conexao) devolve dict -- ver `connect()`.
         self._cursor_factory = cursor_factory
 
+    @property
+    def target_dialect(self) -> str:
+        return self._target
+
+    @property
+    def source_dialect(self) -> str:
+        return self._source
+
     def _new_cursor(self) -> Cursor:
         raw_cursor = self._cursor_factory(self._conn) if self._cursor_factory else self._conn.cursor()
         return Cursor(raw_cursor, self._source, self._target, row_factory=self._row_factory)
@@ -337,8 +345,23 @@ def connect(source_dialect: str, target_dialect: str, dsn: str) -> Connection:
         def after_transaction_end(conn):
             conn.begin()
 
+        # Bug real encontrado empiricamente (nao suposto): `duckdb.DuckDBPyConnection.cursor()` nao
+        # e' um cursor leve como sqlite3/psycopg/pymysql — e' uma conexao/contexto de transacao
+        # PROPRIO e independente. `Connection._new_cursor()` (a classe generica logo acima) chama
+        # `self._conn.cursor()` a cada `execute()`, entao cada statement ia parar num contexto de
+        # transacao diferente do `raw.begin()` feito acima, e `rollback()` virava um no-op silencioso
+        # (nada era desfeito — reproduzido com um teste direto: INSERT nao commitado sobrevivia a um
+        # rollback explicito). Forcar `cursor_factory` a devolver a PROPRIA conexao (que o driver
+        # duckdb aceita chamar `.execute()`/`.fetchone()`/`.fetchall()` diretamente, mesma API de um
+        # cursor) faz todo statement compartilhar o mesmo contexto de transacao que `begin()`/
+        # `commit()`/`rollback()` gerenciam — verificado que resolve o rollback real.
         return Connection(
-            raw, source_dialect, target_dialect, row_factory=row_factory, after_transaction_end=after_transaction_end
+            raw,
+            source_dialect,
+            target_dialect,
+            row_factory=row_factory,
+            after_transaction_end=after_transaction_end,
+            cursor_factory=lambda conn: conn,
         )
 
     if target_dialect == "snowflake":

@@ -30,7 +30,12 @@ def pg_raw_conn():
     except ImportError:
         pytest.skip("psycopg não instalado")
     try:
-        conn = psycopg.connect(_pg_dsn())
+        # `connect_timeout` explicito -- sem isso, psycopg nao tem timeout default nenhum e uma
+        # tentativa contra um Postgres desligado/inacessivel pode travar por VARIOS MINUTOS (timeout
+        # TCP do proprio SO) em vez de falhar rapido e pular graciosamente, como os outros fixtures
+        # de banco (MySQL/Snowflake) ja fazem. Achado de verdade rodando a suite num ambiente onde o
+        # servico do Postgres estava parado.
+        conn = psycopg.connect(_pg_dsn(), connect_timeout=5)
     except Exception as e:
         pytest.skip(f"Postgres não acessível: {e}")
         return
@@ -48,6 +53,42 @@ def pg_raw_conn():
 @pytest.fixture()
 def sqlite_path(tmp_path):
     return str(tmp_path / "test.db")
+
+
+def _redis_uri() -> str:
+    # DB numerado 15 (não o 0 default) de propósito: isola de qualquer dado real que já exista no
+    # Redis de desenvolvimento — permite `FLUSHDB` seguro na limpeza (só esvazia o DB 15, nunca o
+    # 0) em vez de rastrear/filtrar chave por chave, e evita qualquer colisão entre o prefixo de
+    # tabela usado nos testes (ex: "user:1") e um prefixo reservado de teste.
+    return os.environ.get("DBBRIDGE_TEST_REDIS_URI", "redis://localhost:6379/15")
+
+
+@pytest.fixture()
+def redis_client():
+    """Cliente `redis.Redis` cru contra um Redis de verdade, conectado a um DB NUMERADO isolado
+    (15 por padrão, não o 0 default) — pulado graciosamente se o pacote `redis` não estiver
+    instalado ou nenhum Redis estiver acessível (mesmo padrão de `mysql_raw_conn`/
+    `snowflake_raw_conn`). Limpeza faz `FLUSHDB` (seguro aqui porque é um DB numerado dedicado a
+    teste, nunca o DB 0 onde dado real de desenvolvimento poderia estar)."""
+    try:
+        import redis
+    except ImportError:
+        pytest.skip("redis não instalado (extra opcional dbbridgekit[redis])")
+    try:
+        client = redis.Redis.from_url(_redis_uri(), decode_responses=True, socket_connect_timeout=2)
+        client.ping()
+    except Exception as e:
+        pytest.skip(f"Redis não acessível: {e}")
+        return
+    client.flushdb()
+    yield client
+    client.flushdb()
+    client.close()
+
+
+@pytest.fixture()
+def redis_uri() -> str:
+    return _redis_uri()
 
 
 def _mysql_dsn() -> str:

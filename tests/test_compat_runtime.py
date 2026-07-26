@@ -290,6 +290,38 @@ def test_duckdb_target_roundtrip(tmp_path):
     db.close()
 
 
+def test_duckdb_target_rollback_really_undoes_uncommitted_write(tmp_path):
+    """Regressao pra um bug real encontrado empiricamente: `duckdb.DuckDBPyConnection.cursor()`
+    devolve uma conexao/contexto de transacao PROPRIO (diferente de sqlite3/psycopg/pymysql, onde
+    `.cursor()` e' leve e compartilha a transacao da conexao) — a implementacao original de
+    `connect()` criava um cursor novo a cada `execute()` (via `Connection._new_cursor()`), entao
+    cada statement rodava fora do `raw.begin()` feito na conexao, e `rollback()` virava um no-op
+    silencioso (o INSERT nao commitado sobrevivia ao rollback). Corrigido com
+    `cursor_factory=lambda conn: conn` (a propria conexao aceita `.execute()`/`.fetchone()` como um
+    cursor). Teste escrito depois de reproduzir o bug com um script direto contra duckdb-python
+    real (nao suposto)."""
+    import pytest
+
+    pytest.importorskip("duckdb")
+
+    dsn = str(tmp_path / "test.duckdb")
+    db = connect(source_dialect="sqlite", target_dialect="duckdb", dsn=dsn)
+    db.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT)")
+    db.commit()
+    db.execute("INSERT INTO t(id, name) VALUES (?, ?)", (1, "committed"))
+    db.commit()
+    db.execute("INSERT INTO t(id, name) VALUES (?, ?)", (2, "should_be_rolled_back"))
+    db.rollback()
+    rows = db.execute("SELECT id FROM t ORDER BY id").fetchall()
+    assert [r[0] for r in rows] == [1], f"rollback nao desfez o INSERT nao commitado: {rows}"
+    # Confirma que a conexao continua utilizavel normalmente depois do rollback (after_transaction_end).
+    db.execute("INSERT INTO t(id, name) VALUES (?, ?)", (2, "committed2"))
+    db.commit()
+    rows = db.execute("SELECT id FROM t ORDER BY id").fetchall()
+    assert [r[0] for r in rows] == [1, 2]
+    db.close()
+
+
 def test_duckdb_target_unique_violation_raises_canonical_error(tmp_path):
     import pytest
 

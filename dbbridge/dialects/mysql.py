@@ -11,7 +11,14 @@ import re
 from ..core.ir import CheckConstraint, Column, ForeignKey, Index, Schema, Table, UniqueConstraint, View
 from ..core.parser import DialectParser, ParseFinding, ParseResult, register_parser
 from ..core.renderer import DialectRenderer, RenderFinding, RenderResult, register_renderer
-from ..core.sql_lex import split_statements, split_top_level_commas, strip_outer_parens
+from ..core.sql_lex import (
+    parse_alter_table_add_column,
+    quote_identifier_if_reserved,
+    split_statements,
+    split_top_level_commas,
+    starts_with_ddl_keyword,
+    strip_outer_parens,
+)
 from ..core.types import Ambiguity, CanonicalType
 
 _MYSQL_TYPE_MAP = {
@@ -162,14 +169,14 @@ def _parse_table_body(
     for item in split_top_level_commas(body):
         stripped = item.strip()
         upper = stripped.upper()
-        if upper.startswith("PRIMARY KEY"):
+        if starts_with_ddl_keyword(upper, "PRIMARY KEY"):
             for cname in [
                 _strip_identifier(c) for c in strip_outer_parens(stripped[len("PRIMARY KEY") :].strip()).split(",")
             ]:
                 col = next((c for c in columns if c.name == cname), None)
                 if col:
                     col.primary_key = True
-        elif upper.startswith("FOREIGN KEY"):
+        elif starts_with_ddl_keyword(upper, "FOREIGN KEY"):
             action = r"CASCADE|RESTRICT|NO\s+ACTION|SET\s+NULL|SET\s+DEFAULT"
             m = re.match(
                 r'FOREIGN\s+KEY\s*\(([^)]*)\)\s*REFERENCES\s+[`"]?(\w+)[`"]?\s*\(([^)]*)\)'
@@ -190,14 +197,14 @@ def _parse_table_body(
                 )
             else:
                 findings.append(ParseFinding(Ambiguity.UNRECOGNIZED_DDL, stripped, "FOREIGN KEY nao reconhecida."))
-        elif upper.startswith("UNIQUE"):
+        elif starts_with_ddl_keyword(upper, "UNIQUE"):
             uniques.append(
                 UniqueConstraint(
                     None,
                     [_strip_identifier(c) for c in strip_outer_parens(stripped[len("UNIQUE") :].strip()).split(",")],
                 )
             )
-        elif upper.startswith("CHECK"):
+        elif starts_with_ddl_keyword(upper, "CHECK"):
             checks.append(CheckConstraint(None, strip_outer_parens(stripped[len("CHECK") :].strip())))
         else:
             col, col_findings = _parse_column(stripped)
@@ -220,7 +227,27 @@ class MySQLParser(DialectParser):
                 findings.extend(body_findings)
                 schema.tables.append(Table(m.group(2), columns, fks, uniques, checks))
                 continue
+            alter_add = parse_alter_table_add_column(stmt)
+            if alter_add:
+                table_name, col_def = alter_add
+                table = schema.table(table_name)
+                if table is None:
+                    findings.append(
+                        ParseFinding(
+                            Ambiguity.UNRECOGNIZED_DDL,
+                            stmt,
+                            f"ALTER TABLE referencia tabela '{table_name}' não vista ainda.",
+                        )
+                    )
+                    continue
+                col, col_findings = _parse_column(col_def)
+                findings.extend(col_findings)
+                if col:
+                    table.columns.append(col)
+                continue
+
             m = _CREATE_INDEX_RE.match(stmt)
+
             if m:
                 is_unique, idx_name, table_name, cols_txt = m.groups()
                 table = schema.table(table_name)
@@ -276,16 +303,32 @@ _CANONICAL_TO_MYSQL = {
 }
 
 
+def _q(name: str) -> str:
+    """Quota `name` com backtick SE colidir com palavra reservada (ex: `key`, `read`) — sem isso,
+    MySQL/MariaDB recusa a coluna/tabela com erro de sintaxe real (achado migrando o schema de
+    producao da SiteFactory: `message_templates.key`)."""
+    return quote_identifier_if_reserved(name, "`")
+
+
 def _render_column(col: Column) -> str:
     if col.type == CanonicalType.VARCHAR and col.length:
         type_sql = f"VARCHAR({col.length})"
+    elif col.type == CanonicalType.VARCHAR:
+        # Bug real encontrado migrando um schema de producao de verdade (SiteFactory, coluna
+        # `builders.name VARCHAR` vinda do SQLite, sem tamanho — SQLite aceita VARCHAR sem tamanho
+        # como afinidade de tipo pura): sem este ramo, caia no `_CANONICAL_TO_MYSQL.get(...)`
+        # abaixo, que devolve "VARCHAR" puro — MySQL/MariaDB EXIGE tamanho explicito em VARCHAR,
+        # "VARCHAR" sozinho e erro de sintaxe (1064). TEXT e a escolha mais segura (nenhum teto
+        # arbitrario que arrisque truncar dado real), mesmo principio de dialects/oracle.py
+        # (VARCHAR2(4000))/dialects/db2.py (VARCHAR(32672)) pro mesmo problema.
+        type_sql = "TEXT"
     elif col.type == CanonicalType.NUMERIC and col.precision:
         type_sql = f"DECIMAL({col.precision}{',' + str(col.scale) if col.scale else ''})"
     elif col.type == CanonicalType.ENUM and col.enum_values:
         type_sql = "ENUM(" + ",".join(f"'{v}'" for v in col.enum_values) + ")"
     else:
         type_sql = _CANONICAL_TO_MYSQL.get(col.type, "TEXT")
-    parts = [col.name, type_sql]
+    parts = [_q(col.name), type_sql]
     if not col.nullable and not col.primary_key:
         parts.append("NOT NULL")
     if col.auto_increment:
@@ -308,20 +351,23 @@ class MySQLRenderer(DialectRenderer):
         for table in schema.tables:
             lines = [_render_column(c) for c in table.columns]
             for fk in table.foreign_keys:
-                clause = f"FOREIGN KEY({','.join(fk.columns)}) REFERENCES {fk.ref_table}({','.join(fk.ref_columns)})"
+                cols = ",".join(_q(c) for c in fk.columns)
+                ref_cols = ",".join(_q(c) for c in fk.ref_columns)
+                clause = f"FOREIGN KEY({cols}) REFERENCES {_q(fk.ref_table)}({ref_cols})"
                 if fk.on_delete:
                     clause += f" ON DELETE {fk.on_delete}"
                 if fk.on_update:
                     clause += f" ON UPDATE {fk.on_update}"
                 lines.append(clause)
             for uq in table.unique_constraints:
-                lines.append(f"UNIQUE({','.join(uq.columns)})")
+                lines.append(f"UNIQUE({','.join(_q(c) for c in uq.columns)})")
             for chk in table.check_constraints:
                 lines.append(f"CHECK({chk.expression})")
-            statements.append(f"CREATE TABLE IF NOT EXISTS {table.name} (\n  " + ",\n  ".join(lines) + "\n)")
+            statements.append(f"CREATE TABLE IF NOT EXISTS {_q(table.name)} (\n  " + ",\n  ".join(lines) + "\n)")
             for idx in table.indexes:
+                idx_cols = ",".join(_q(c) for c in idx.columns)
                 statements.append(
-                    f"CREATE {'UNIQUE ' if idx.unique else ''}INDEX {idx.name} ON {table.name}({','.join(idx.columns)})"
+                    f"CREATE {'UNIQUE ' if idx.unique else ''}INDEX {_q(idx.name)} ON {_q(table.name)}({idx_cols})"
                 )
         for view in schema.views:
             statements.append(f"CREATE OR REPLACE VIEW {view.name} AS {view.query}")

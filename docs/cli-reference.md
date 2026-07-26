@@ -113,6 +113,28 @@ dbbridge validate --from sqlite --to postgres \
 **Código de saída `1`** se `all_ok` for `False` — mesmo padrão de `migrate-data`, pra travar
 automação.
 
+## `dbbridge execute-plan --from <origem> --to <destino> <schema.sql> [--apply-schema --target-dsn <dsn>] [--source-dsn <dsn> --tables <t1> [t2 ...]]`
+
+Gera o plano semântico completo (mesmo pipeline de `dbbridge plan`, cobre destinos relacionais e
+não-relacionais) e, opcionalmente, executa ele. Sem `--apply-schema`, é dry-run puro — só mostra o
+plano. Com `--apply-schema --target-dsn`, aplica o DDL de verdade no destino. Se `--source-dsn` e
+`--tables` também forem passados, migra os dados e valida contagens/checksum na mesma chamada —
+preview, aplicar schema, migrar dados e validar, tudo num comando só, sem precisar encadear
+`execute-plan` + `migrate-data` + `validate` manualmente.
+
+```bash
+dbbridge execute-plan --from sqlite --to postgres schema.sql --json                    # so preview
+dbbridge execute-plan --from sqlite --to postgres schema.sql \
+    --apply-schema --target-dsn "host=localhost dbname=app"                            # so schema
+dbbridge execute-plan --from sqlite --to postgres schema.sql \
+    --apply-schema --target-dsn "host=localhost dbname=app" \
+    --source-dsn ./app.db --tables users leads --json                                  # schema + dados + validacao
+```
+
+**Saída**: relatório do plano (JSON com `--json`) seguido, se dados foram migrados, do relatório de
+`migrate-data` e de `validate` na mesma execução. **Código de saída `1`** se o schema falhar ao
+aplicar, ou se a migração/validação de dados encontrar alguma divergência.
+
 ## `dbbridge doctor`
 
 Diagnóstico rápido do ambiente: quais dialetos têm parser/renderer registrados, se o driver

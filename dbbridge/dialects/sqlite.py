@@ -24,7 +24,14 @@ from ..core.ir import (
 )
 from ..core.parser import DialectParser, ParseFinding, ParseResult, register_parser
 from ..core.renderer import DialectRenderer, RenderFinding, RenderResult, register_renderer
-from ..core.sql_lex import split_statements, split_top_level_commas, strip_outer_parens
+from ..core.sql_lex import (
+    parse_alter_table_add_column,
+    quote_identifier_if_reserved,
+    split_statements,
+    split_top_level_commas,
+    starts_with_ddl_keyword,
+    strip_outer_parens,
+)
 from ..core.types import Ambiguity, CanonicalType
 
 # ---------------------------------------------------------------------------
@@ -146,14 +153,14 @@ def _parse_table_body(
     for item in split_top_level_commas(body):
         stripped = item.strip()
         upper = stripped.upper()
-        if upper.startswith("PRIMARY KEY"):
+        if starts_with_ddl_keyword(upper, "PRIMARY KEY"):
             cols_txt = strip_outer_parens(stripped[len("PRIMARY KEY") :].strip())
             col_names = [c.strip(" \"'`[]") for c in cols_txt.split(",")]
             for cname in col_names:
                 col = next((c for c in columns if c.name == cname), None)
                 if col:
                     col.primary_key = True
-        elif upper.startswith("FOREIGN KEY"):
+        elif starts_with_ddl_keyword(upper, "FOREIGN KEY"):
             # Ver dialects/postgres.py — mesmo conjunto fixo de ações de FK em vez de `\w+(?:\s+\w+)?`
             # genérico (bug real: capturava "CASCADE ON" por engano).
             _FK_ACTION = r"CASCADE|RESTRICT|NO\s+ACTION|SET\s+NULL|SET\s+DEFAULT"
@@ -178,11 +185,11 @@ def _parse_table_body(
                 )
             else:
                 findings.append(ParseFinding(Ambiguity.UNRECOGNIZED_DDL, stripped, "FOREIGN KEY não reconhecida."))
-        elif upper.startswith("UNIQUE"):
+        elif starts_with_ddl_keyword(upper, "UNIQUE"):
             cols_txt = strip_outer_parens(stripped[len("UNIQUE") :].strip())
             col_names = [c.strip(" \"'`[]") for c in cols_txt.split(",")]
             uniques.append(UniqueConstraint(name=None, columns=col_names))
-        elif upper.startswith("CHECK"):
+        elif starts_with_ddl_keyword(upper, "CHECK"):
             expr = strip_outer_parens(stripped[len("CHECK") :].strip())
             checks.append(CheckConstraint(name=None, expression=expr))
         else:
@@ -218,7 +225,27 @@ class SQLiteParser(DialectParser):
                 )
                 continue
 
+            alter_add = parse_alter_table_add_column(stmt)
+            if alter_add:
+                table_name, col_def = alter_add
+                table = schema.table(table_name)
+                if table is None:
+                    findings.append(
+                        ParseFinding(
+                            Ambiguity.UNRECOGNIZED_DDL,
+                            stmt,
+                            f"ALTER TABLE referencia tabela '{table_name}' não vista ainda.",
+                        )
+                    )
+                    continue
+                col, col_findings = _parse_column(col_def)
+                findings.extend(col_findings)
+                if col:
+                    table.columns.append(col)
+                continue
+
             m = _CREATE_INDEX_RE.match(stmt)
+
             if m:
                 is_unique, _, idx_name, table_name, cols_txt = m.groups()
                 cols = [c.strip(" \"'`[]") for c in cols_txt.split(",")]
@@ -277,6 +304,13 @@ _CANONICAL_TO_SQLITE = {
 }
 
 
+def _q(name: str) -> str:
+    """Quota `name` com aspa dupla SE colidir com palavra reservada (ex: `key`, `read`) — sem isso,
+    SQLite recusa a coluna/tabela com erro de sintaxe real (mesmo bug real achado migrando o schema
+    de produção da SiteFactory, ver dialects/mysql.py)."""
+    return quote_identifier_if_reserved(name, '"')
+
+
 def _render_column(col: Column) -> str:
     if col.type == CanonicalType.VARCHAR and col.length:
         type_sql = f"VARCHAR({col.length})"
@@ -284,7 +318,7 @@ def _render_column(col: Column) -> str:
         type_sql = f"NUMERIC({col.precision}{',' + str(col.scale) if col.scale else ''})"
     else:
         type_sql = _CANONICAL_TO_SQLITE.get(col.type, "TEXT")
-    parts = [col.name, type_sql]
+    parts = [_q(col.name), type_sql]
     if col.primary_key:
         parts.append("PRIMARY KEY")
         if col.auto_increment:
@@ -297,7 +331,7 @@ def _render_column(col: Column) -> str:
         parts.append(f"DEFAULT {col.default}")
     if col.type == CanonicalType.ENUM and col.enum_values:
         values = ",".join(f"'{v}'" for v in col.enum_values)
-        parts.append(f"CHECK({col.name} IN ({values}))")
+        parts.append(f"CHECK({_q(col.name)} IN ({values}))")
     return " ".join(parts)
 
 
@@ -311,25 +345,26 @@ class SQLiteRenderer(DialectRenderer):
         for table in schema.tables:
             lines = [_render_column(c) for c in table.columns]
             for fk in table.foreign_keys:
-                cols = ",".join(fk.columns)
-                ref_cols = ",".join(fk.ref_columns)
-                clause = f"FOREIGN KEY({cols}) REFERENCES {fk.ref_table}({ref_cols})"
+                cols = ",".join(_q(c) for c in fk.columns)
+                ref_cols = ",".join(_q(c) for c in fk.ref_columns)
+                clause = f"FOREIGN KEY({cols}) REFERENCES {_q(fk.ref_table)}({ref_cols})"
                 if fk.on_delete:
                     clause += f" ON DELETE {fk.on_delete}"
                 if fk.on_update:
                     clause += f" ON UPDATE {fk.on_update}"
                 lines.append(clause)
             for uq in table.unique_constraints:
-                lines.append(f"UNIQUE({','.join(uq.columns)})")
+                lines.append(f"UNIQUE({','.join(_q(c) for c in uq.columns)})")
             for chk in table.check_constraints:
                 lines.append(f"CHECK({chk.expression})")
-            statements.append(f"CREATE TABLE IF NOT EXISTS {table.name} (\n  " + ",\n  ".join(lines) + "\n)")
+            statements.append(f"CREATE TABLE IF NOT EXISTS {_q(table.name)} (\n  " + ",\n  ".join(lines) + "\n)")
             for idx in table.indexes:
                 kind = "UNIQUE INDEX" if idx.unique else "INDEX"
-                statements.append(f"CREATE {kind} IF NOT EXISTS {idx.name} ON {table.name}({','.join(idx.columns)})")
+                idx_cols = ",".join(_q(c) for c in idx.columns)
+                statements.append(f"CREATE {kind} IF NOT EXISTS {_q(idx.name)} ON {_q(table.name)}({idx_cols})")
 
         for view in schema.views:
-            statements.append(f"CREATE VIEW IF NOT EXISTS {view.name} AS {view.query}")
+            statements.append(f"CREATE VIEW IF NOT EXISTS {_q(view.name)} AS {view.query}")
 
         for trigger in schema.triggers:
             findings.append(

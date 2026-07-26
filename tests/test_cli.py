@@ -77,8 +77,8 @@ def test_targets_command_json(capsys):
 
     names = {target["name"]: target for target in parsed["data"]["targets"]}
     assert names["postgres"]["production_ready"] is True
-    assert names["mongodb"]["status"] == "simulation_ready"
-    assert set(names) == {"sqlite", "postgres", "mysql", "mongodb"}
+    assert names["mongodb"]["status"] == "rewrite_supported"
+    assert {"sqlite", "postgres", "mysql", "mongodb"}.issubset(names)
 
 
 def test_billing_plan_command_json(capsys):
@@ -238,50 +238,73 @@ def test_execute_plan_command_requires_dsn_to_apply(tmp_path):
         main(["execute-plan", "--from", "sqlite", "--to", "sqlite", str(sql_file), "--apply-schema"])
 
 
-def test_auto_command_dry_run_json(tmp_path, capsys):
+def test_execute_plan_command_requires_apply_schema_with_source_dsn(tmp_path):
     sql_file = tmp_path / "schema.sql"
     sql_file.write_text("CREATE TABLE t(id INTEGER PRIMARY KEY)", encoding="utf-8")
-    main(["auto", "--from", "sqlite", "--to", "sqlite", str(sql_file), "--json"])
-    parsed = json.loads(capsys.readouterr().out)
-    assert parsed["data"]["ok"] is True
-    assert parsed["data"]["execution"]["dry_run"] is True
+    with pytest.raises(SystemExit):
+        main(["execute-plan", "--from", "sqlite", "--to", "sqlite", str(sql_file), "--source-dsn", "x", "--tables", "t"])
 
 
-def test_auto_command_applies_schema_to_sqlite(tmp_path, capsys):
+def test_execute_plan_command_migrates_and_validates_data_in_one_call(tmp_path, capsys):
+    """O fluxo simples de ponta a ponta (preview -> aplica schema -> migra dados -> valida) num
+    unico comando -- sem isso, precisaria de 3 chamadas separadas (execute-plan, migrate-data,
+    validate) pra uma tarefa que devia ser de um comando so."""
+    import sqlite3
+
     sql_file = tmp_path / "schema.sql"
+    sql_file.write_text("CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT NOT NULL)", encoding="utf-8")
+
+    source = tmp_path / "source.db"
+    conn = sqlite3.connect(str(source))
+    conn.execute("CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT NOT NULL)")
+    conn.execute("INSERT INTO users(id, name) VALUES (1, 'Alice')")
+    conn.execute("INSERT INTO users(id, name) VALUES (2, 'Bob')")
+    conn.commit()
+    conn.close()
+
     target = tmp_path / "target.db"
-    sql_file.write_text("CREATE TABLE t(id INTEGER PRIMARY KEY)", encoding="utf-8")
-    main(["auto", "--from", "sqlite", "--to", "sqlite", str(sql_file), "--target-dsn", str(target), "--json"])
-    parsed = json.loads(capsys.readouterr().out)
-    assert parsed["data"]["ok"] is True
-    assert parsed["data"]["applied"] is True
-
-
-def test_auto_command_authorizes_code_adaptation(tmp_path, capsys):
-    sql_file = tmp_path / "schema.sql"
-    project = tmp_path / "project"
-    project.mkdir()
-    app = project / "app.py"
-    sql_file.write_text("CREATE TABLE t(id INTEGER PRIMARY KEY)", encoding="utf-8")
-    app.write_text("def f(c, id):\n    c.execute('SELECT * FROM t WHERE id=?', (id,))\n", encoding="utf-8")
-
     main(
         [
-            "auto",
+            "execute-plan",
             "--from",
             "sqlite",
             "--to",
-            "postgres",
+            "sqlite",
             str(sql_file),
-            "--code-path",
-            str(project),
-            "--authorize-code",
+            "--apply-schema",
+            "--target-dsn",
+            str(target),
+            "--source-dsn",
+            str(source),
+            "--tables",
+            "users",
             "--json",
         ]
     )
-    parsed = json.loads(capsys.readouterr().out)
-    assert parsed["data"]["code_changes_applied"] == 1
-    assert "id=%s" in app.read_text(encoding="utf-8")
+    out = capsys.readouterr().out
+    # 3 objetos JSON impressos em sequencia (nao uma lista) -- raw_decode encontra um por vez.
+    decoder = json.JSONDecoder()
+    parsed_docs = []
+    pos = 0
+    text = out.strip()
+    while pos < len(text):
+        while text[pos].isspace():
+            pos += 1
+        obj, end = decoder.raw_decode(text, pos)
+        parsed_docs.append(obj)
+        pos = end
+    titles = [d["title"] for d in parsed_docs]
+    assert "DBBridge execute-plan (sqlite -> sqlite)" in titles
+    assert "DBBridge migrate-data" in titles
+    assert "DBBridge validate" in titles
+    migrate_doc = next(d for d in parsed_docs if d["title"] == "DBBridge migrate-data")
+    assert migrate_doc["data"]["tables"][0]["rows_copied"] == 2
+    validate_doc = next(d for d in parsed_docs if d["title"] == "DBBridge validate")
+    assert validate_doc["data"]["all_ok"] is True
+
+    target_conn = sqlite3.connect(str(target))
+    rows = target_conn.execute("SELECT COUNT(*) FROM users").fetchone()
+    assert rows[0] == 2
 
 
 def test_patch_command_does_not_write(tmp_path, capsys):

@@ -104,7 +104,14 @@ from ..core.ir import (
 )
 from ..core.parser import DialectParser, ParseFinding, ParseResult, register_parser
 from ..core.renderer import DialectRenderer, RenderFinding, RenderResult, register_renderer
-from ..core.sql_lex import split_statements, split_top_level_commas, strip_outer_parens
+from ..core.sql_lex import (
+    parse_alter_table_add_column,
+    quote_identifier_if_reserved,
+    split_statements,
+    split_top_level_commas,
+    starts_with_ddl_keyword,
+    strip_outer_parens,
+)
 from ..core.types import Ambiguity, CanonicalType
 
 # Família NUMBER: NUMBER/DECIMAL/DEC/NUMERIC aceitam precisão/escala explícita `(p[,s])`;
@@ -389,14 +396,14 @@ def _parse_table_body(
     for item in split_top_level_commas(body):
         stripped = item.strip()
         upper = stripped.upper()
-        if upper.startswith("PRIMARY KEY"):
+        if starts_with_ddl_keyword(upper, "PRIMARY KEY"):
             cols_txt = strip_outer_parens(stripped[len("PRIMARY KEY") :].strip())
             col_names = [c.strip(' "') for c in cols_txt.split(",")]
             for cname in col_names:
                 col = next((c for c in columns if c.name == cname), None)
                 if col:
                     col.primary_key = True
-        elif upper.startswith("FOREIGN KEY"):
+        elif starts_with_ddl_keyword(upper, "FOREIGN KEY"):
             m = re.match(
                 r'FOREIGN\s+KEY\s*\(([^)]*)\)\s*REFERENCES\s+"?(\w+)"?\s*\(([^)]*)\)'
                 rf"(?:\s+ON\s+DELETE\s+({_FK_ACTION}))?(?:\s+ON\s+UPDATE\s+({_FK_ACTION}))?\s*$",
@@ -418,11 +425,11 @@ def _parse_table_body(
                 )
             else:
                 findings.append(ParseFinding(Ambiguity.UNRECOGNIZED_DDL, stripped, "FOREIGN KEY não reconhecida."))
-        elif upper.startswith("UNIQUE"):
+        elif starts_with_ddl_keyword(upper, "UNIQUE"):
             cols_txt = strip_outer_parens(stripped[len("UNIQUE") :].strip())
             col_names = [c.strip(' "') for c in cols_txt.split(",")]
             uniques.append(UniqueConstraint(name=None, columns=col_names))
-        elif upper.startswith("CHECK"):
+        elif starts_with_ddl_keyword(upper, "CHECK"):
             expr = strip_outer_parens(stripped[len("CHECK") :].strip())
             checks.append(CheckConstraint(name=None, expression=expr))
         else:
@@ -458,7 +465,27 @@ class SnowflakeParser(DialectParser):
                 )
                 continue
 
+            alter_add = parse_alter_table_add_column(stmt)
+            if alter_add:
+                table_name, col_def = alter_add
+                table = schema.table(table_name)
+                if table is None:
+                    findings.append(
+                        ParseFinding(
+                            Ambiguity.UNRECOGNIZED_DDL,
+                            stmt,
+                            f"ALTER TABLE referencia tabela '{table_name}' não vista ainda.",
+                        )
+                    )
+                    continue
+                col, col_findings = _parse_column(col_def)
+                findings.extend(col_findings)
+                if col:
+                    table.columns.append(col)
+                continue
+
             m = _CREATE_VIEW_RE.match(stmt)
+
             if m:
                 schema.views.append(View(name=m.group(1), query=m.group(2).strip()))
                 continue
@@ -525,6 +552,13 @@ def _numeric_base_type(col: Column) -> str:
     return "NUMBER"
 
 
+def _q(name: str) -> str:
+    """Quota `name` com aspa dupla SE colidir com palavra reservada — sem isso, Snowflake recusa a
+    coluna/tabela com erro de sintaxe real (mesmo bug real achado migrando o schema de produção da
+    SiteFactory, ver dialects/mysql.py)."""
+    return quote_identifier_if_reserved(name, '"')
+
+
 def _render_column(col: Column) -> str:
     if col.type == CanonicalType.VARCHAR:
         type_sql = f"VARCHAR({col.length})" if col.length else "VARCHAR"
@@ -561,7 +595,7 @@ def _render_column(col: Column) -> str:
     else:
         type_sql = _CANONICAL_TO_SNOWFLAKE.get(col.type, "VARCHAR")
 
-    parts = [col.name, type_sql]
+    parts = [_q(col.name), type_sql]
     if col.auto_increment:
         # AUTOINCREMENT tem que vir logo após o tipo (antes de PRIMARY KEY/NOT NULL/etc) — mesma
         # posição exigida pelo IDENTITY do SQL Server (ver dialects/sqlserver.py), única posição
@@ -577,7 +611,7 @@ def _render_column(col: Column) -> str:
         parts.append(f"DEFAULT {col.default}")
     if col.type == CanonicalType.ENUM and col.enum_values:
         values = ",".join(f"'{v}'" for v in col.enum_values)
-        parts.append(f"CHECK({col.name} IN ({values}))")
+        parts.append(f"CHECK({_q(col.name)} IN ({values}))")
     return " ".join(parts)
 
 
@@ -595,16 +629,16 @@ class SnowflakeRenderer(DialectRenderer):
                 # tradução nenhuma — a gramática Snowflake aceita o conjunto completo verbatim
                 # (diferente de dialects/oracle.py, que só tem CASCADE/SET NULL, ou
                 # dialects/sqlserver.py, que traduz RESTRICT -> NO ACTION por não ter a palavra).
-                cols = ",".join(fk.columns)
-                ref_cols = ",".join(fk.ref_columns)
-                clause = f"FOREIGN KEY({cols}) REFERENCES {fk.ref_table}({ref_cols})"
+                cols = ",".join(_q(c) for c in fk.columns)
+                ref_cols = ",".join(_q(c) for c in fk.ref_columns)
+                clause = f"FOREIGN KEY({cols}) REFERENCES {_q(fk.ref_table)}({ref_cols})"
                 if fk.on_delete:
                     clause += f" ON DELETE {fk.on_delete}"
                 if fk.on_update:
                     clause += f" ON UPDATE {fk.on_update}"
                 lines.append(clause)
             for uq in table.unique_constraints:
-                lines.append(f"UNIQUE({','.join(uq.columns)})")
+                lines.append(f"UNIQUE({','.join(_q(c) for c in uq.columns)})")
             for chk in table.check_constraints:
                 lines.append(f"CHECK({chk.expression})")
             # `CREATE TABLE IF NOT EXISTS`, nunca `CREATE OR REPLACE TABLE`, apesar deste último
@@ -614,7 +648,7 @@ class SnowflakeRenderer(DialectRenderer):
             # abaixo), que é seguro. Escolher `OR REPLACE` como default de renderização de TABELA
             # seria uma escolha silenciosamente perigosa; `IF NOT EXISTS` é idempotente e nunca
             # destrói dado (mesma escolha de dialects/postgres.py).
-            statements.append(f"CREATE TABLE IF NOT EXISTS {table.name} (\n  " + ",\n  ".join(lines) + "\n)")
+            statements.append(f"CREATE TABLE IF NOT EXISTS {_q(table.name)} (\n  " + ",\n  ".join(lines) + "\n)")
             for idx in table.indexes:
                 # Snowflake não tem `CREATE INDEX` nenhum (ver docstring do módulo) — nunca
                 # fabricar essa sintaxe (seria SQL inválido). Reporta e omite, mesmo tratamento já
@@ -635,7 +669,7 @@ class SnowflakeRenderer(DialectRenderer):
             # CREATE OR REPLACE VIEW, mesma forma idiomática já usada em dialects/oracle.py e
             # dialects/postgres.py — seguro pra VIEW (sem dado próprio pra perder), diferente de
             # TABLE (ver comentário acima).
-            statements.append(f"CREATE OR REPLACE VIEW {view.name} AS {view.query}")
+            statements.append(f"CREATE OR REPLACE VIEW {_q(view.name)} AS {view.query}")
 
         for trigger in schema.triggers:
             findings.append(

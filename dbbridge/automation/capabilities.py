@@ -3,15 +3,24 @@
 Esta camada e deliberadamente conservadora: ela descreve o que a DBBridgeKit consegue fazer hoje,
 o que so existe como blueprint seguro e o que ainda precisa de adaptador real antes de qualquer
 uso em producao.
-"""
+
+Todo campo é derivado MECANICAMENTE do registro único de verdade
+(`refactor/capabilities.py::DATABASE_REGISTRY`) — esta camada não mantém uma segunda cópia escrita
+à mão de "qual banco faz o quê". Antes desta versão, esta camada cobria só 4 bancos hardcoded
+(sqlite/postgres/mysql/mongodb) enquanto o registro principal já cobria ~21 — nenhum bug de
+divergência chegou a existir aqui só porque a lista era pequena demais pra divergir, mas o mesmo
+padrão (duas fontes de verdade descrevendo o mesmo banco) foi exatamente a causa do bug real
+corrigido em `refactor/capabilities.py` nesta sessão (ver `docs/limitations.md`). Ampliar pra todo
+o catálogo através de uma derivação mecânica (sem lista de nomes hardcoded) evita reintroduzir essa
+classe de bug."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from ..core.renderer import available_renderers
+from ..core.errors import SUPPORTED_ERROR_TARGETS
 from ..core.types import DataModel
-from .targets import TARGET_PROFILES, TargetProfile
+from ..refactor.capabilities import DATABASE_REGISTRY, DatabaseCapabilities, SupportLevel, level_at_least
 
 
 @dataclass(frozen=True)
@@ -72,80 +81,49 @@ class CapabilityMatrix:
         }
 
 
-def _relational_capability(profile: TargetProfile) -> TargetCapability:
-    renderers = set(available_renderers())
-    common_sql = profile.name in renderers
-    # MySQL entrou pro Compatibility Mode em tempo real (compat/runtime.py::connect(), via
-    # pymysql) na mesma leva que ganhou tradução de erro — deixou de ser só DDL/schema.
-    core_runtime = profile.name in {"sqlite", "postgres", "mysql"}
-    status = "production_core" if core_runtime else "ddl_supported"
-    tier = "commercial_core" if core_runtime else "commercial_ddl"
+def _commercial_tier(*, production_ready: bool, simulation: bool, blueprint: bool) -> str:
+    if production_ready:
+        return "commercial_core"
+    if simulation:
+        return "commercial_simulation"
+    if blueprint:
+        return "commercial_ddl"
+    return "blueprint"
+
+
+def target_capability(caps: DatabaseCapabilities) -> TargetCapability:
+    """Deriva a capacidade comercial mecanicamente do registro real — nenhum campo aqui é uma
+    opinião nova, cada um reflete um campo já verificado/testado de `DatabaseCapabilities` (ou,
+    pra `error_translation`, o registro real e único em `core/errors.py::SUPPORTED_ERROR_TARGETS`,
+    que cobre tanto os dialetos SQL via `compat/runtime.py` quanto NoSQL via os simulation
+    executors — nunca uma segunda lista mantida à mão aqui)."""
+    error_translation = caps.name in SUPPORTED_ERROR_TARGETS
+    simulation = level_at_least(caps.level, SupportLevel.REWRITE_SUPPORTED) and caps.validation
+    production_ready = caps.level == SupportLevel.FULLY_SUPPORTED and caps.production_apply
+    blueprint = level_at_least(caps.level, SupportLevel.BLUEPRINT_ONLY)
+
     return TargetCapability(
-        name=profile.name,
-        model=profile.model,
-        aliases=profile.aliases,
-        parser=common_sql,
-        renderer=common_sql,
-        blueprint=True,
-        simulation=core_runtime,
-        apply_schema=core_runtime,
-        data_migration=core_runtime,
-        code_migration=core_runtime,
-        error_translation=common_sql,
-        production_ready=core_runtime,
-        commercial_tier=tier,
-        status=status,
-        evidence=("unit_tests", "round_trip_ddl") if common_sql else (),
-        next_action="Adicionar driver/runtime e testes de integracao para aplicacao real."
-        if not core_runtime
-        else "Validar DSN do cliente e rodar shadow migration antes do cutover.",
-        notes=(),
+        name=caps.name,
+        model=caps.family,
+        aliases=caps.aliases,
+        parser=caps.analyze,
+        renderer=caps.analyze,
+        blueprint=blueprint,
+        simulation=simulation,
+        apply_schema=caps.schema_migration,
+        data_migration=caps.data_migration,
+        code_migration=caps.rewrite,
+        error_translation=error_translation,
+        production_ready=production_ready,
+        commercial_tier=_commercial_tier(production_ready=production_ready, simulation=simulation, blueprint=blueprint),
+        status=caps.level.value,
+        evidence=("unit_tests", "round_trip_ddl") if caps.analyze else (),
+        # Reaproveita o MESMO texto de `limitations` já escrito e mantido em
+        # `refactor/capabilities.py` pra este banco — nunca duplica/inventa uma segunda descrição.
+        next_action=caps.limitations[0] if caps.limitations else "Sem observação adicional registrada.",
+        notes=caps.limitations[1:],
     )
-
-
-def _mongodb_capability(profile: TargetProfile) -> TargetCapability:
-    return TargetCapability(
-        name=profile.name,
-        model=profile.model,
-        aliases=profile.aliases,
-        parser=True,
-        renderer=True,
-        blueprint=True,
-        simulation=True,
-        apply_schema=False,
-        data_migration=False,
-        code_migration=True,
-        error_translation=True,
-        production_ready=False,
-        commercial_tier="commercial_simulation",
-        status="simulation_ready",
-        evidence=("unit_tests", "optional_integration_test", "pymongo_simulation"),
-        next_action="Implementar migracao incremental e cutover controlado antes de liberar apply NoSQL.",
-        notes=("Simulacao usa database temporario e remove por padrao.",),
-    )
-
-
-def _blueprint_only_capability(profile: TargetProfile) -> TargetCapability:
-    return TargetCapability(
-        name=profile.name,
-        model=profile.model,
-        aliases=profile.aliases,
-        blueprint=True,
-        commercial_tier="blueprint",
-        status="adapter_required",
-        evidence=("semantic_blueprint",),
-        next_action=f"Implementar adaptador real de simulacao/validacao para {profile.name}.",
-        notes=("Plano semantico e bloqueio seguro existem; execucao real ainda nao.",),
-    )
-
-
-def target_capability(profile: TargetProfile) -> TargetCapability:
-    if profile.model == DataModel.RELATIONAL:
-        return _relational_capability(profile)
-    if profile.name == "mongodb":
-        return _mongodb_capability(profile)
-    return _blueprint_only_capability(profile)
 
 
 def build_capability_matrix() -> CapabilityMatrix:
-    return CapabilityMatrix([target_capability(profile) for profile in TARGET_PROFILES])
+    return CapabilityMatrix([target_capability(caps) for caps in DATABASE_REGISTRY.values()])

@@ -6,6 +6,8 @@ from __future__ import annotations
 import hashlib
 from dataclasses import dataclass, field
 
+from ..core.sql_lex import quote_identifier_for_dialect
+
 
 @dataclass
 class TableValidation:
@@ -58,8 +60,10 @@ def _row_checksum(connection, table: str, columns: list[str]) -> str:
     """Concatena todas as linhas (ordenadas por todas as colunas, pra não depender de ordem física
     de armazenamento) e faz hash — barato o bastante pra tabelas de tamanho moderado; ver
     `skip_checksum_above` em `validate_table` pra tabelas grandes onde isso seria caro demais."""
-    col_list = ",".join(columns)
-    rows = connection.execute(f"SELECT {col_list} FROM {table} ORDER BY {col_list}").fetchall()
+    dialect = getattr(connection, "target_dialect", None)
+    quoted_table = quote_identifier_for_dialect(table, dialect)
+    col_list = ",".join(quote_identifier_for_dialect(c, dialect) for c in columns)
+    rows = connection.execute(f"SELECT {col_list} FROM {quoted_table} ORDER BY {col_list}").fetchall()
     h = hashlib.sha256()
     for row in rows:
         values = [row[c] if hasattr(row, "keys") else row[i] for i, c in enumerate(columns)]
@@ -75,8 +79,10 @@ def validate_table(
     columns: list[str] | None = None,
     skip_checksum_above: int = 100_000,
 ) -> TableValidation:
-    source_count = source_connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
-    target_count = target_connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+    source_table = quote_identifier_for_dialect(table, getattr(source_connection, "target_dialect", None))
+    target_table = quote_identifier_for_dialect(table, getattr(target_connection, "target_dialect", None))
+    source_count = source_connection.execute(f"SELECT COUNT(*) FROM {source_table}").fetchone()[0]
+    target_count = target_connection.execute(f"SELECT COUNT(*) FROM {target_table}").fetchone()[0]
 
     source_checksum = target_checksum = None
     if columns and source_count <= skip_checksum_above:

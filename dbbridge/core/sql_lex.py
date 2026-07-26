@@ -7,6 +7,8 @@ o suficiente pra dividir texto corretamente sem cortar no meio de uma expressão
 
 from __future__ import annotations
 
+import re
+
 
 def _split_respecting_parens_and_quotes(text: str, sep: str) -> list[str]:
     parts: list[str] = []
@@ -101,3 +103,127 @@ def strip_outer_parens(text: str) -> str:
     if text.startswith("(") and text.endswith(")"):
         return text[1:-1].strip()
     return text
+
+
+_KEYWORD_BOUNDARY_CACHE: dict[str, re.Pattern[str]] = {}
+
+
+def starts_with_ddl_keyword(text: str, keyword: str) -> bool:
+    """Verifica se `text` (ja em maiusculas) comeca com a palavra-chave de constraint `keyword`
+    (ex: "CHECK", "UNIQUE", "PRIMARY KEY") seguida de fronteira de palavra real (espaco, `(`, ou
+    fim da string) — nunca so prefixo textual puro (`str.startswith`). Bug real encontrado
+    migrando um schema de producao de verdade (157 tabelas): uma coluna chamada `checked_in_at`
+    virava maiusculo `CHECKED_IN_AT`, que `"CHECKED_IN_AT".startswith("CHECK")` reconhecia como
+    inicio de uma clausula CHECK de tabela — o resto do nome da coluna (`ED_IN_AT`) virava a
+    'expressao' do CHECK, corrompendo o schema inteiro silenciosamente. Mesmo risco real pra
+    colunas como `unique_id`/`unique_code` contra o prefixo UNIQUE. Usado em todos os 10 dialetos
+    relacionais (sqlite/postgres/mysql/oracle/sqlserver/db2/duckdb/snowflake/bigquery/redshift)."""
+    pattern = _KEYWORD_BOUNDARY_CACHE.get(keyword)
+    if pattern is None:
+        pattern = re.compile(r"^" + re.escape(keyword) + r"(?=[\s(]|$)")
+        _KEYWORD_BOUNDARY_CACHE[keyword] = pattern
+    return pattern.match(text) is not None
+
+
+_ALTER_TABLE_ADD_COLUMN_RE = re.compile(
+    r'ALTER\s+TABLE\s+["\'`\[]?(\w+)["\'`\]]?\s+ADD\s+(?:COLUMN\s+)?'
+    r"(?!CONSTRAINT\b|PRIMARY\b|FOREIGN\b|UNIQUE\b|CHECK\b)(.+)",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def parse_alter_table_add_column(stmt: str) -> tuple[str, str] | None:
+    """Reconhece `ALTER TABLE nome ADD [COLUMN] definicao` — a variante de evolução de schema mais
+    comum em qualquer dialeto SQL real (`ADD CONSTRAINT`/`ADD PRIMARY KEY`/etc. são EXCLUÍDOS de
+    propósito via negative lookahead, nunca tratados como definição de coluna por engano — ficam
+    como `ParseFinding` honesto de "não reconhecido", mesmo princípio de nunca fingir suporte que
+    não existe). Devolve `(nome_tabela, texto_da_definição_da_coluna)` ou `None`. Usado por todos
+    os 10 dialetos relacionais, cada um reaproveitando seu próprio `_parse_column` já existente —
+    nenhuma lógica de tipo/constraint duplicada aqui."""
+    m = _ALTER_TABLE_ADD_COLUMN_RE.match(stmt.strip())
+    if not m:
+        return None
+    return m.group(1), m.group(2).strip()
+
+
+# Palavras reservadas ANSI SQL-92/SQL:2003 (o núcleo estável, comum a praticamente todo motor SQL
+# real) mais um punhado de nomes de coluna comuns que colidem na prática (achado real: SiteFactory,
+# um schema de produção de 157 tabelas de verdade, tinha colunas chamadas `key` e `read`). Lista
+# deliberadamente conservadora (prefere quotar demais — inofensivo — a quotar de menos, que gera
+# erro de sintaxe real no destino, exatamente o bug que motivou isto). Compartilhada por todos os 10
+# dialetos relacionais; cada um só escolhe o CARACTERE de quoting certo (backtick/aspas duplas/
+# colchetes), a lista de palavras é a mesma em todos.
+RESERVED_IDENTIFIERS = frozenset(
+    {
+        "ADD", "ALL", "ALTER", "AND", "ANY", "AS", "ASC", "BEGIN", "BETWEEN", "BY", "CASCADE",
+        "CASE", "CAST", "CHECK", "COLLATE", "COLUMN", "COMMIT", "CONSTRAINT", "CREATE", "CROSS",
+        "CURRENT", "CURRENT_DATE", "CURRENT_TIME", "CURRENT_TIMESTAMP", "CURRENT_USER", "CURSOR",
+        "DATABASE", "DEFAULT", "DEFERRABLE", "DELETE", "DESC", "DISTINCT", "DROP", "ELSE", "END",
+        "ESCAPE", "EXCEPT", "EXISTS", "EXPLAIN", "EXTERNAL", "FALSE", "FETCH", "FOR", "FOREIGN",
+        "FROM", "FULL", "FUNCTION", "GRANT", "GROUP", "HAVING", "IF", "IN", "INDEX", "INNER",
+        "INSERT", "INTERSECT", "INTO", "IS", "JOIN", "KEY", "LEFT", "LIKE", "LIMIT", "LOCAL",
+        "LOCK", "MATCH", "NATURAL", "NO", "NOT", "NULL", "OFFSET", "ON", "ONLY", "OR", "ORDER",
+        "OUTER", "OVER", "PARTITION", "PRIMARY", "PROCEDURE", "RANGE", "READ", "REFERENCES",
+        "RESTRICT", "REVOKE", "RIGHT", "ROLLBACK", "ROW", "ROWS", "SCHEMA", "SELECT", "SEQUENCE",
+        "SESSION_USER", "SET", "SOME", "SYSTEM_USER", "TABLE", "TABLESPACE", "TEMPORARY", "THEN",
+        "TO", "TRANSACTION", "TRIGGER", "TRUE", "TRUNCATE", "UNION", "UNIQUE", "UNKNOWN", "UPDATE",
+        "USER", "USING", "VALUES", "VIEW", "WHEN", "WHERE", "WINDOW", "WITH", "WRITE",
+    }
+)
+
+
+def is_reserved_identifier(name: str) -> bool:
+    """Verifica se `name` colide com uma palavra reservada SQL — sem isso, uma coluna real chamada
+    `key`/`read`/`order`/etc. gera SQL invalido no destino (achado real migrando o schema de
+    producao da SiteFactory: `message_templates.key`/`user_notifications.read` quebravam com erro
+    de sintaxe 1064 no MySQL). Case-insensitive (mesma comparacao que todo motor SQL real faz pra
+    palavra-chave)."""
+    return name.upper() in RESERVED_IDENTIFIERS
+
+
+def quote_identifier_if_reserved(name: str, quote_char: str) -> str:
+    """Envolve `name` no caractere de quoting do dialeto (aspa dupla, backtick, ou colchete de
+    abertura pro SQL Server — ver `quote_identifier_if_reserved_bracket` pros dois caracteres) SE
+    e só se colidir com uma palavra reservada — identificadores comuns continuam saindo sem quote,
+    minimizando a diferença visual pro SQL já gerado antes desta correção."""
+    if is_reserved_identifier(name):
+        return f"{quote_char}{name}{quote_char}"
+    return name
+
+
+def quote_identifier_if_reserved_bracket(name: str) -> str:
+    """Mesma lógica de `quote_identifier_if_reserved`, mas pro quoting de colchetes do SQL Server
+    (`[nome]` — abertura e fechamento são caracteres diferentes, não dá pra reaproveitar a versão
+    de caractere único)."""
+    if is_reserved_identifier(name):
+        return f"[{name}]"
+    return name
+
+
+# Caractere de quoting de identificador por dialeto de DESTINO real (o que `compat.runtime.connect`
+# de fato suporta) — usado por `migration/data_migration.py`, que gera SQL genérico sem conhecer o
+# dialeto de cada lado da migração além do que a própria `Connection` carrega
+# (`Connection.target_dialect`). SQL Server fica de fora do dict (usa colchete, dois caracteres
+# diferentes) — tratado à parte por `quote_identifier_for_dialect`.
+_DIALECT_QUOTE_CHAR = {
+    "sqlite": '"',
+    "postgres": '"',
+    "mysql": "`",
+    "duckdb": '"',
+    "snowflake": '"',
+    "oracle": '"',
+    "db2": '"',
+    "bigquery": "`",
+    "redshift": '"',
+}
+
+
+def quote_identifier_for_dialect(name: str, dialect: str) -> str:
+    """Quota `name` SE colidir com palavra reservada, escolhendo o caractere certo pro `dialect`
+    de destino real. Dialeto desconhecido (ainda sem Compatibility Mode, ex: sqlserver) devolve o
+    nome sem alteração — mesmo princípio de nunca aplicar uma regra que não foi verificada pra esse
+    caso especificamente."""
+    quote_char = _DIALECT_QUOTE_CHAR.get(dialect)
+    if quote_char is None:
+        return name
+    return quote_identifier_if_reserved(name, quote_char)

@@ -3,6 +3,56 @@
 Formato baseado em [Keep a Changelog](https://keepachangelog.com/), versionamento em
 [SemVer](https://semver.org/).
 
+## [0.4.0] - 2026-07-26
+
+### Corrigido (bugs reais, encontrados migrando um schema de produção real de 157 tabelas)
+
+- **Bug de parsing em TODOS os 10 dialetos relacionais**: uma coluna cujo nome começa com uma
+  palavra-chave de constraint (`checked_in_at` vs `CHECK`, `unique_id` vs `UNIQUE`, etc.) era
+  reconhecida por engano como início de uma cláusula de tabela (`str.startswith` sem checar
+  fronteira de palavra), corrompendo o schema silenciosamente. Corrigido com
+  `core/sql_lex.py::starts_with_ddl_keyword` (checagem real de fronteira de palavra).
+- **`VARCHAR`/`NVARCHAR` sem tamanho gerava erro de sintaxe real em MySQL e SQL Server** — SQLite
+  aceita `VARCHAR` sem tamanho (afinidade de tipo pura), mas MySQL/SQL Server exigem tamanho
+  explícito. Corrigido com fallback pra `TEXT`/`NVARCHAR(MAX)` (mesmo princípio já usado por
+  Oracle/DB2 pro mesmo problema).
+- **Identificadores que colidem com palavra reservada SQL (ex: coluna chamada `key`, `read`,
+  `order`) nunca eram escapados** — gerava erro de sintaxe real no destino. Corrigido com quoting
+  defensivo em todos os 10 renderers de dialeto e em `migration/data_migration.py`/`validator.py`
+  (`core/sql_lex.py::quote_identifier_for_dialect` e variantes).
+
+### Adicionado
+
+- **`ALTER TABLE ADD COLUMN`** reconhecido por todos os 10 dialetos relacionais (evolução de schema
+  incremental, além de `CREATE TABLE`) — reaproveita o parser de coluna já existente de cada
+  dialeto, nunca confunde `ADD CONSTRAINT`/`ADD PRIMARY KEY`/etc. com uma coluna.
+- **`execute-plan --source-dsn/--tables`**: com `--apply-schema --target-dsn` já aplicando o schema,
+  passar também `--source-dsn`/`--tables` migra os dados e valida contagens/checksum na mesma
+  chamada — preview, aplicar schema, migrar dados e validar, tudo num comando só.
+- DuckDB promovido para `fully_supported` (real: fluxo orquestrado completo provado contra um
+  arquivo DuckDB de verdade, incluindo um bug real de rollback encontrado e corrigido em
+  `compat/runtime.py` — o driver DuckDB precisa reusar a própria conexão como cursor pra
+  `rollback()` funcionar de verdade).
+
+### Removido (breaking change)
+
+- **Comandos `auto` e `eject`** removidos desta distribuição — ficam exclusivos da plataforma
+  hospedada (DBBridge Cloud). O fluxo de migração de ponta a ponta que `auto` cobria (preview →
+  aplicar schema → migrar dados → validar) agora é feito por `execute-plan` com os novos flags (ver
+  acima). Quem dependia de `dbbridge auto`/`dbbridge eject` diretamente precisa migrar pro fluxo
+  novo ou pra plataforma hospedada.
+
+### Corrigido (documentação)
+
+- `QUICK_START.md` reescrito inteiramente — a versão anterior tinha conteúdo fabricado sem relação
+  com auto/eject: contagem de bancos suportados incorreta, sintaxe de CLI inexistente, assinaturas
+  de API Python inventadas, um arquivo de configuração (`.dbbridge.yml`) nunca implementado, e
+  claims sem nenhuma base real. Todo comando/trecho de código da nova versão foi executado de
+  verdade contra a CLI/API reais antes de ser aceito.
+- `README.md`/`docs/guide.md`/`docs/compatibility-matrix.md`/`docs/cli-reference.md` corrigidos pra
+  refletir a contagem real de bancos `fully_supported` (4: SQLite/PostgreSQL/MySQL/DuckDB — não 12)
+  e pra remover as seções dedicadas a `auto`/`eject`.
+
 ## [0.2.0] - 2026-07-16
 
 ### Adicionado (FASE 1: DuckDB + Snowflake → FULLY_SUPPORTED)

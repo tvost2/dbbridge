@@ -27,13 +27,46 @@ dbbridge targets --json
 This target has a real live-connection driver (Compatibility Mode, `compat/runtime.py::connect()`)
 plus real schema AND data migration (`migration/schema_migration.py`/`data_migration.py`/
 `validator.py`) tested against a real instance — the step up from "schema planning only" below, but
-not yet run through the full orchestrated `eject` flow (`analyze→apply→migrate→validate→finalize`),
-which is what separates it from the `commercial_core` tier above.
+not yet proven through the same end-to-end code-rewrite + migrate + validate pipeline that backs the
+`commercial_core` tier above.
 
 | Target | Model | Parser | Renderer | Live driver | Schema migration | Data migration | Production apply |
 |---|---|---|---|---|---|---|---|
 | DuckDB | relational | yes | yes | yes | yes | yes | no |
 | Snowflake | relational | yes | yes | yes | yes | yes | no |
+
+## Legacy File Source (one-way, real schema + data migration tested — never a target)
+
+DBF (dBASE III/IV/5, Visual FoxPro) is structurally different from every dialect above: there is no
+DDL to parse, because the schema lives in the same binary file as the data (the field table in the
+`.dbf` header). `dialects/dbf.py`'s parser reads that header directly — via `dbfread`
+(`pip install dbbridgekit[dbf]`) — into the same canonical IR every other dialect converges through,
+so `dbbridge translate --from dbf --to postgres`, `plan`, `migrate-data`, and `validate` all work
+against it already, with `sql_file`/`--source-dsn` treated as a file (or a folder of `.dbf` files,
+one table each) instead of DDL text or a live connection string.
+
+It is source-only by design: there is no `DBFRenderer` (nothing writes a `.dbf` back), and it never
+appears as a candidate target in `recommend`/`benchmark`/the Blueprint UI (all three now filter
+candidates by `name in available_renderers()` specifically because of this). `rewrite=False` in the
+capability registry, since there's no application code that imports/queries a `.dbf` file live — it's
+always a one-time import of a file that is already sitting still.
+
+| Target | Model | Parser | Renderer | Schema migration | Data migration | Validation | Production apply |
+|---|---|---|---|---|---|---|---|
+| DBF (dBASE/FoxPro) | relational | yes | no (source-only) | yes | yes | yes (count) | no |
+
+Tested end-to-end against a real, hand-built dBASE III file (not a synthetic schema-only case): C
+(→VARCHAR), N with/without decimals (→NUMERIC(p,s) / INTEGER / BIGINT), L (→BOOLEAN), D (→DATE)
+fields, applied as real `CREATE TABLE` DDL against a live local PostgreSQL 17 instance, with real
+row data copied through `DBFSourceConnection` + `migration/data_migration.py` and read back to
+confirm exact value equality (strings, `Decimal` balances, booleans, dates) — not just row counts.
+Field types without a real fixture in the test suite yet (`F`/float, `I`/FoxPro integer, `Y`/currency,
+`B`/double, `M`/memo, `G`/`P`/OLE-binary) are covered by direct unit tests of the type-mapping
+function against synthetic field descriptors, not a real `.dbf` byte layout for each — see
+`refactor/capabilities.py`'s `dbf` entry for the exact, per-type reasoning (and known ambiguity: `B`
+means Double in Visual FoxPro but a binary memo pointer in plain dBASE IV — Visual FoxPro's meaning
+was assumed, since it's the dominant real-world usage today). DBF carries no primary key in the file
+itself (`.cdx`/`.mdx` index files, when present, are not read) — no column is ever guessed as PK.
 
 ## Real-Server Validated (real execution against a live instance, NOT yet commercial or full data migration)
 
@@ -68,7 +101,7 @@ non-Elastic servers (and vice versa) via a compatibility header, so this does no
 ## Partial Support (real, tested, NOT commercial-ready)
 
 These targets have a genuine parser + renderer (registered the same way as the commercial ones,
-via `dbbridge/dialects/`), covered by real unit tests, and `dbbridge translate`/`plan`/`scan`/`eject`
+via `dbbridge/dialects/`), covered by real unit tests, and `dbbridge translate`/`plan`/`scan`
 produce a real schema plan for them — but none have a live-connection driver, real-server
 validation, data migration, or production-apply support. Treat these as "schema planning only."
 

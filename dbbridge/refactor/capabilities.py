@@ -199,17 +199,17 @@ _DOCUMENT_REAL = {
     "mongodb": DatabaseCapabilities(
         name="mongodb",
         family=DataModel.DOCUMENT,
-        level=SupportLevel.FULLY_SUPPORTED,
+        level=SupportLevel.REWRITE_SUPPORTED,
         aliases=("mongo",),
         analyze=True,
         rewrite=True,
-        schema_migration=True,
-        data_migration=True,
+        schema_migration=False,
+        data_migration=False,
         validation=True,
         production_apply=False,
         introspection=True,
         live_execution=True,
-        eject_e2e=True,
+        eject_e2e=False,
         tested_versions=("MongoDB 4.4.29",),
         supported_languages=_PY_JS_TS,
         supported_frameworks=("pymongo", "motor", "mongodb_node_driver", "mongoose"),
@@ -282,7 +282,12 @@ _NOSQL_PARTIAL = {
         limitations=(
             "Semantic IR + Capability Analyzer + Strategy Planner + schema-as-code real "
             "(dbbridge/automation/key_value_target.py), mas sem validacao contra servidor real — "
-            "toda saida e manual_review por design (Redis nao tem DDL).",
+            "toda saida e manual_review por design (Redis nao tem DDL). Direcao OPOSTA (Redis como "
+            "ORIGEM, pra migrar PRA FORA de um uso indevido como banco principal) tem parser real "
+            "e testado contra um servidor Redis de verdade (dbbridge/dialects/redis.py) — infere "
+            "Schema por convencao de nome de chave + TYPE real via SCAN, nunca KEYS *; nao muda o "
+            "nivel deste registro (que descreve a capacidade de RENDERIZAR pra Redis como alvo, "
+            "nao de LER dele como origem).",
         ),
     ),
     "dynamodb": DatabaseCapabilities(
@@ -305,14 +310,14 @@ _NOSQL_PARTIAL = {
     "neo4j": DatabaseCapabilities(
         name="neo4j",
         family=DataModel.GRAPH,
-        level=SupportLevel.FULLY_SUPPORTED,
+        level=SupportLevel.REWRITE_SUPPORTED,
         analyze=True,
         rewrite=True,
-        schema_migration=True,
-        data_migration=True,
+        schema_migration=False,
+        data_migration=False,
         validation=True,
         live_execution=True,
-        eject_e2e=True,
+        eject_e2e=False,
         tested_versions=("Neo4j Community 2026.06.0",),
         supported_languages=_PY_JS_TS,
         supported_frameworks=("neo4j-python-driver", "neo4j-driver"),
@@ -354,14 +359,14 @@ _NOSQL_PARTIAL = {
     "cassandra": DatabaseCapabilities(
         name="cassandra",
         family=DataModel.WIDE_COLUMN,
-        level=SupportLevel.FULLY_SUPPORTED,
+        level=SupportLevel.REWRITE_SUPPORTED,
         analyze=True,
         rewrite=True,
-        schema_migration=True,
-        data_migration=True,
+        schema_migration=False,
+        data_migration=False,
         validation=True,
         live_execution=True,
-        eject_e2e=True,
+        eject_e2e=False,
         tested_versions=("Apache Cassandra 3.11.19",),
         supported_languages=_PY_JS_TS,
         supported_frameworks=("cassandra-driver",),
@@ -425,14 +430,14 @@ _NOSQL_PARTIAL = {
     "opensearch": DatabaseCapabilities(
         name="opensearch",
         family=DataModel.SEARCH,
-        level=SupportLevel.FULLY_SUPPORTED,
+        level=SupportLevel.REWRITE_SUPPORTED,
         analyze=True,
         rewrite=True,
-        schema_migration=True,
-        data_migration=True,
+        schema_migration=False,
+        data_migration=False,
         validation=True,
         live_execution=True,
-        eject_e2e=True,
+        eject_e2e=False,
         tested_versions=("OpenSearch 3.7.0",),
         supported_languages=_PY_JS_TS,
         supported_frameworks=("opensearch-py", "@opensearch-project/opensearch"),
@@ -465,15 +470,10 @@ _RELATIONAL_PARTIAL = {
     "sqlserver": DatabaseCapabilities(
         name="sqlserver",
         family=DataModel.RELATIONAL,
-        level=SupportLevel.FULLY_SUPPORTED,
+        level=SupportLevel.PARTIAL,
         aliases=("mssql",),
         analyze=True,
         rewrite=True,
-        schema_migration=True,
-        data_migration=True,
-        validation=True,
-        live_execution=True,
-        eject_e2e=True,
         tested_versions=(),
         supported_languages=_PY_JS_TS,
         supported_frameworks=("pyodbc", "pymssql", "mssql", "tedious"),
@@ -488,14 +488,9 @@ _RELATIONAL_PARTIAL = {
     "oracle": DatabaseCapabilities(
         name="oracle",
         family=DataModel.RELATIONAL,
-        level=SupportLevel.FULLY_SUPPORTED,
+        level=SupportLevel.PARTIAL,
         analyze=True,
         rewrite=True,
-        schema_migration=True,
-        data_migration=True,
-        validation=True,
-        live_execution=True,
-        eject_e2e=True,
         supported_languages=_PY_NATIVE,
         supported_frameworks=("cx_Oracle", "oracledb"),
         limitations=(
@@ -507,14 +502,9 @@ _RELATIONAL_PARTIAL = {
     "db2": DatabaseCapabilities(
         name="db2",
         family=DataModel.RELATIONAL,
-        level=SupportLevel.FULLY_SUPPORTED,
+        level=SupportLevel.PARTIAL,
         analyze=True,
         rewrite=True,
-        schema_migration=True,
-        data_migration=True,
-        validation=True,
-        live_execution=True,
-        eject_e2e=True,
         supported_languages=_PY_NATIVE,
         supported_frameworks=("ibm_db",),
         limitations=(
@@ -527,14 +517,14 @@ _RELATIONAL_PARTIAL = {
     "snowflake": DatabaseCapabilities(
         name="snowflake",
         family=DataModel.RELATIONAL,
-        level=SupportLevel.FULLY_SUPPORTED,
+        level=SupportLevel.MIGRATION_SUPPORTED,
         analyze=True,
         rewrite=True,
         schema_migration=True,
         data_migration=True,
         validation=True,
         live_execution=True,
-        eject_e2e=True,
+        eject_e2e=False,
         supported_languages=_PY_NATIVE,
         supported_frameworks=("snowflake-connector-python",),
         limitations=(
@@ -601,25 +591,90 @@ _RELATIONAL_PARTIAL = {
         schema_migration=True,
         data_migration=True,
         validation=True,
+        production_apply=True,
         live_execution=True,
+        rollback=True,
         eject_e2e=True,
-        supported_languages=_PY_JS_TS,
+        supported_languages=("python",),
         supported_frameworks=("duckdb",),
         limitations=(
             "Introspeccao AO VIVO (ler catalogo de um arquivo DuckDB existente pra reconstruir DDL "
-            "via `server/uploads/schema_introspection.py`) ainda nao esta implementada — mesma "
-            "lacuna do Snowflake, so a migracao PRA DENTRO do DuckDB foi provada; "
-            "introspection=False reflete isso. Parser/renderer DuckDB reais (sintaxe proxima de Postgres) — diferente de "
-            "Snowflake/Redshift/BigQuery, o DuckDB atual APLICA PRIMARY KEY/UNIQUE/FOREIGN KEY de "
-            "verdade (indice ART automatico), mas a gramatica de FOREIGN KEY nao tem NENHUMA clausula "
-            "ON DELETE/ON UPDATE. Sem SERIAL/IDENTITY — auto-incremento so via CREATE SEQUENCE + "
-            "DEFAULT nextval() explicito. Compatibility Mode (`compat.runtime.connect`), migracao "
-            "de schema (`migration/schema_migration.py`) e de dados (`migration/data_migration.py`) "
-            "com validacao (`migration/validator.py`) todos reais e testados contra um DuckDB de "
-            "verdade (embutido, sem servidor) — falta so passar pelo fluxo `eject` orquestrado "
-            "completo (analyze->apply->migrate->validate->finalize) pra virar `fully_supported`, "
-            "mesmo bar do sqlite/postgres/mysql. Rows via Compatibility Mode sao tupla posicional "
-            "pura (`row[0]`, nao `row['coluna']`) — duckdb-python nao tem row-factory nativo.",
+            "via `server/uploads/schema_introspection.py`) ainda nao esta implementada — "
+            "introspection=False reflete isso (nao e' exigido pelo bar de `fully_supported`, que e' "
+            "sobre analyze/rewrite/schema_migration/data_migration/validation/production_apply, ver "
+            "test_fully_supported_databases_have_all_capability_flags_true). Parser/renderer DuckDB "
+            "reais (sintaxe proxima de Postgres) — diferente de Snowflake/Redshift/BigQuery, o "
+            "DuckDB atual APLICA PRIMARY KEY/UNIQUE/FOREIGN KEY de verdade (indice ART automatico), "
+            "mas a gramatica de FOREIGN KEY nao tem NENHUMA clausula ON DELETE/ON UPDATE. Sem "
+            "SERIAL/IDENTITY — auto-incremento so via CREATE SEQUENCE + DEFAULT nextval() explicito. "
+            "Compatibility Mode (`compat.runtime.connect`), migracao de schema "
+            "(`migration/schema_migration.py`) e de dados (`migration/data_migration.py`) com "
+            "validacao (`migration/validator.py`) todos reais e testados contra um DuckDB de verdade "
+            "(embutido, sem servidor). Fluxo `eject` orquestrado completo (analyze->apply->migrate-"
+            ">validate->finalize) provado com target='duckdb' em tests/test_eject_e2e.py, mesmo bar "
+            "do sqlite/postgres/mysql — rewrite nativo via `DuckdbTargetStyle` "
+            "(`refactor/targets/relational.py`, `duckdb.connect(dsn)`, mesmo padrao do sqlite/"
+            "postgres: repassa o dsn original verbatim). Rows via Compatibility Mode sao tupla "
+            "posicional pura (`row[0]`, nao `row['coluna']`) — duckdb-python nao tem row-factory "
+            "nativo. Rollback: bug real encontrado e corrigido nesta auditoria — "
+            "`duckdb.DuckDBPyConnection.cursor()` abria um contexto de transacao proprio (diferente "
+            "de sqlite3/psycopg/pymysql), entao `rollback()` era um no-op silencioso; corrigido "
+            "forcando `cursor_factory` a reusar a propria conexao em `compat/runtime.py`, com teste "
+            "de regressao real em tests/test_compat_runtime.py::"
+            "test_duckdb_target_rollback_really_undoes_uncommitted_write. Sem suporte JS/TS "
+            "(supported_languages restrito a python — sem binding Node testado/verificado).",
+        ),
+    ),
+}
+
+# DBF (dBASE III/IV/5, Visual FoxPro): fonte legada só-leitura, NUNCA alvo — sem `rewrite` porque
+# não há um "driver DBF" que uma aplicação real importe e chame em tempo de execução pra reescrever
+# (diferente de sqlite3/psycopg/pymysql); é sempre uma importação pontual de arquivo parado, não uma
+# dependência viva de app. Por isso não se encaixa exatamente na progressão normal dos níveis acima
+# (que assumem `rewrite` como pré-requisito narrativo pra migration_supported) — os flags individuais
+# é que contam a verdade aqui, não o nome do nível.
+_LEGACY_FILE_SOURCES = {
+    "dbf": DatabaseCapabilities(
+        name="dbf",
+        family=DataModel.RELATIONAL,
+        level=SupportLevel.MIGRATION_SUPPORTED,
+        analyze=False,
+        rewrite=False,
+        schema_migration=True,
+        data_migration=True,
+        validation=True,
+        production_apply=False,
+        introspection=False,
+        live_execution=False,
+        rollback=False,
+        eject_e2e=False,
+        supported_languages=(),
+        supported_frameworks=("dbfread",),
+        limitations=(
+            "Fonte de dados LEGADA, nunca alvo — não existe DBFRenderer nem faz sentido um "
+            "(dbbridge/dialects/dbf.py). Schema não vem de DDL texto: o parser lê o header binário "
+            "do próprio arquivo .dbf (via dbfread, pip install dbbridgekit[dbf]), então "
+            "introspection=False não reflete uma lacuna — reflete que não existe 'servidor ao vivo' "
+            "pra este dialeto, o arquivo estático JÁ É a fonte da verdade, sem a distinção "
+            "analyze_only/blueprint_only que os outros dialetos têm. Tipos: C/N/F/I/L/D/T mapeados "
+            "com regra determinística (ver dialects/dbf.py); Y (Currency) fixado em NUMERIC(19,4) "
+            "por spec FoxPro; B (Double/binário, ambíguo entre dBASE IV e Visual FoxPro) assumido "
+            "Double; M (memo) mapeado TEXT, conteúdo real só resolvido se o .dbt/.fpt companheiro "
+            "existir junto do .dbf (dbfread resolve automaticamente); G/P (OLE/imagem) viram BINARY "
+            "com finding explícito (pode não ser recuperável sem o driver original). DBF não guarda "
+            "chave primária no arquivo em si — nenhuma coluna é marcada PK automaticamente (índices "
+            ".cdx/.mdx, quando existem, ficam em arquivo separado e não são lidos). rewrite=False de "
+            "propósito: eject rewrite existe pra código de app que importa um driver e roda query "
+            "AO VIVO — DBF é sempre uma importação pontual de arquivo parado, não uma dependência "
+            "viva; por isso não passa pelo fluxo `eject` orquestrado (eject_e2e=False, mesma barra "
+            "que duckdb/snowflake). `schema_migration`/`data_migration`/`validation` testados de "
+            "verdade contra uma tabela .dbf construída manualmente (bytes reais, formato dBASE III) "
+            "→ CREATE TABLE Postgres real → cópia de linha real → contagem E conteúdo conferidos "
+            "(tests/test_dbf_dialect.py + prova manual descrita na memória do projeto). Leitura via "
+            "`DBFSourceConnection` (dialects/dbf.py) plugada direto no CLI (migrate-data/validate/"
+            "translate/plan, quando --from dbf) — não passa por compat/runtime.py::connect() "
+            "(_SUPPORTED_TARGETS), que é especificamente pra Compatibility Mode com um alvo AO VIVO; "
+            "DBF nunca é alvo de nada.",
         ),
     ),
 }
@@ -629,6 +684,7 @@ DATABASE_REGISTRY: dict[str, DatabaseCapabilities] = {
     **_RELATIONAL_PARTIAL,
     **_DOCUMENT_REAL,
     **_NOSQL_PARTIAL,
+    **_LEGACY_FILE_SOURCES,
 }
 
 _ALIAS_INDEX: dict[str, str] = {}

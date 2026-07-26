@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "dbbridgekit"
-version = "0.3.0"
-description = "Database migration automation toolkit with canonical IR, SQL dialect translation, AI-assisted planning, and safe SQL/NoSQL transition blueprints."
+version = "0.4.0"
+description = "Database migration toolkit built on a canonical IR: real schema and data migration across 10 SQL dialects (with checksum validation), a Compatibility Mode shim for zero-downtime cutover, and safe SQL/NoSQL transition blueprints — never a silent guess."
 readme = "README.md"
 requires-python = ">=3.9"
 license = { text = "MIT" }
@@ -33,6 +33,7 @@ dependencies = [
 dev = ["pytest>=7.0", "pytest-cov>=4.0", "ruff>=0.6", "mypy>=1.10", "build>=1.0", "twine>=5.0", "moto[s3]>=5.0", "fakeredis>=2.20"]
 mongodb = ["pymongo>=4.6"]
 mysql = ["pymysql>=1.1"]
+dbf = ["dbfread>=2.0"]
 duckdb = ["duckdb>=1.0"]
 snowflake = ["snowflake-connector-python>=3.10"]
 neo4j = ["neo4j>=5.0"]
@@ -76,6 +77,7 @@ markers = [
     "opensearch: testes que exigem OpenSearch/opensearch-py",
     "cassandra: testes que exigem Cassandra/cassandra-driver",
     "mysql: testes que exigem MySQL/PyMySQL",
+    "dbf: testes que exigem arquivo .dbf real (dbfread)",
     "duckdb: testes que exigem DuckDB/duckdb-python",
     "snowflake: testes que exigem Snowflake/snowflake-connector-python",
     "server: testes que exigem o extra opcional dbbridgekit[server] (FastAPI)",

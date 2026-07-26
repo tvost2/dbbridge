@@ -303,3 +303,23 @@ def test_roundtrip_postgres_to_postgres_preserves_structure():
     assert t1.column("id").auto_increment == t2.column("id").auto_increment
     assert t1.column("price").precision == t2.column("price").precision
     assert t1.column("price").scale == t2.column("price").scale
+
+
+def test_alter_table_add_column_appends_to_existing_table():
+    """Extensao real de catalogo: ALTER TABLE ADD COLUMN (a evolucao de schema mais comum em
+    qualquer app real) -- reaproveita o mesmo _parse_column ja usado dentro de CREATE TABLE."""
+    result = _parse('CREATE TABLE t(id INTEGER PRIMARY KEY); ALTER TABLE t ADD COLUMN nickname VARCHAR(50);')
+    assert result.ok
+    table = result.schema.table("t")
+    assert table is not None
+    assert "nickname" in [c.name for c in table.columns]
+
+
+def test_alter_table_add_constraint_is_never_misparsed_as_column():
+    """Guarda contra a mesma classe de bug do keyword-boundary: ADD CONSTRAINT/PRIMARY KEY/etc NAO
+    pode virar uma coluna bogus chamada 'CONSTRAINT'/'PRIMARY' -- fica como finding honesto."""
+    result = _parse("CREATE TABLE t(id INTEGER PRIMARY KEY, other INTEGER); "
+                     "ALTER TABLE t ADD CONSTRAINT ck CHECK (other > 0);")
+    table = result.schema.table("t")
+    assert [c.name for c in table.columns] == ["id", "other"]
+    assert any(f.kind.value == "unrecognized_ddl" for f in result.findings)

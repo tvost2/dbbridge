@@ -95,6 +95,23 @@ class UnknownDatabaseError(DBBridgeError):
     adivinhar uma categoria, preserva a exceção original em `.original` pra quem precisar."""
 
 
+# Nomes canônicos que `translate_error` abaixo de fato reconhece — mantido como constante pública
+# pra quem precisar SABER a cobertura sem duplicar a lista à mão (ver
+# `automation/capabilities.py::target_capability`, que deriva `error_translation` disto em vez de
+# reimplementar o mesmo mapeamento com um risco real de divergir).
+SUPPORTED_ERROR_TARGETS = (
+    "sqlite",
+    "postgres",
+    "mysql",
+    "duckdb",
+    "snowflake",
+    "mongodb",
+    "neo4j",
+    "opensearch",
+    "cassandra",
+)
+
+
 def translate_error(dialect: str, exc: Exception) -> DBBridgeError:
     """Ponto de entrada único: traduz uma exceção NATIVA de driver (`sqlite3.*`, `psycopg.errors.*`,
     `pymysql.err.*`, `pymongo.errors.*`) pra hierarquia canônica acima. `dialect` é o TARGET real

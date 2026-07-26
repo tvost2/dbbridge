@@ -66,7 +66,22 @@ def infer_data_model(target: str, requested: DataModel | str = "auto") -> DataMo
     if requested != "auto":
         return DataModel(requested)
     profile = get_target_profile(target)
-    return profile.model if profile else DataModel.RELATIONAL
+    if profile is not None:
+        return profile.model
+    # `TARGET_PROFILES` acima e deliberadamente restrito ao catalogo comercial (ver
+    # `automation/capabilities.py` e o teste-guarda `test_capability_matrix_does_not_advertise_
+    # unvalidated_targets`) — mas o registro mais amplo do `eject` (`refactor/capabilities.py`, ~21
+    # bancos) ja sabe a familia semantica correta de cada um. Sem este fallback, `--to neo4j`/
+    # `--to cassandra`/etc. caiam silenciosamente em DataModel.RELATIONAL (default abaixo) e
+    # `_plan_relational` respondia com uma mensagem enganosa ("target relacional ainda nao tem
+    # renderer") para um banco que na verdade e grafo/wide-column/document e tem parser/blueprint
+    # reais — nao muda nenhuma capacidade comercial, so corrige o roteamento pro planejador certo.
+    from ..refactor.capabilities import get_database_capabilities
+
+    caps = get_database_capabilities(target)
+    if caps is not None:
+        return caps.family
+    return DataModel.RELATIONAL
 
 
 def known_targets() -> list[str]:

@@ -224,6 +224,42 @@ def test_full_schema_and_data_migration_sqlite_to_duckdb(tmp_path, sqlite_path):
     target.close()
 
 
+def test_full_migration_with_reserved_word_table_and_column_names(tmp_path, sqlite_path):
+    """Bug real encontrado migrando o schema de produção da SiteFactory (157 tabelas):
+    `message_templates.key`/`user_notifications.read` são palavras reservadas SQL — sem quoting
+    defensivo em schema_migration/data_migration/validator, a migração falhava com erro de sintaxe
+    real no destino. Prova o pipeline completo (schema real + dados reais + validação por checksum)
+    contra um alvo com nome de TABELA e de COLUNA reservados ao mesmo tempo."""
+    import pytest
+
+    pytest.importorskip("duckdb")
+
+    src_raw = sqlite3.connect(sqlite_path)
+    src_raw.execute("CREATE TABLE \"order\"(id INTEGER PRIMARY KEY, key TEXT NOT NULL, read INTEGER)")
+    src_raw.execute("INSERT INTO \"order\"(id, key, read) VALUES (1, 'welcome_email', 0)")
+    src_raw.execute("INSERT INTO \"order\"(id, key, read) VALUES (2, 'reset_password', 1)")
+    src_raw.commit()
+    src_raw.close()
+
+    source_sql = 'CREATE TABLE "order"(id INTEGER PRIMARY KEY, key TEXT NOT NULL, read INTEGER)'
+
+    target = connect("sqlite", "duckdb", str(tmp_path / "reserved_word_test.duckdb"))
+    schema_result = migrate_schema(source_sql, "sqlite", "duckdb", target_connection=target)
+    assert schema_result.statements_executed >= 1
+
+    source = connect("sqlite", "sqlite", sqlite_path)
+    data_result = migrate_data(source, target, tables=["order"])
+    assert data_result.total_rows == 2
+    assert data_result.all_counts_match
+
+    validation = validate(source, target, tables={"order": ["id", "key", "read"]})
+    assert validation.all_ok
+    assert validation.tables[0].checksums_match is True
+
+    source.close()
+    target.close()
+
+
 def test_migrate_schema_applies_ddl_against_real_snowflake(snowflake_raw_conn, snowflake_dsn):
     target = connect("sqlite", "snowflake", snowflake_dsn)
     # AUTOINCREMENT/IDENTITY sao sinonimos de coluna na Snowflake (ao contrario do DuckDB, que nao

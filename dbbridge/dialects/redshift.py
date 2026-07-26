@@ -138,7 +138,14 @@ from ..core.ir import (
 )
 from ..core.parser import DialectParser, ParseFinding, ParseResult, register_parser
 from ..core.renderer import DialectRenderer, RenderFinding, RenderResult, register_renderer
-from ..core.sql_lex import split_statements, split_top_level_commas, strip_outer_parens
+from ..core.sql_lex import (
+    parse_alter_table_add_column,
+    quote_identifier_if_reserved,
+    split_statements,
+    split_top_level_commas,
+    starts_with_ddl_keyword,
+    strip_outer_parens,
+)
 from ..core.types import Ambiguity, CanonicalType
 
 # Vocabulario de tipos Redshift -> CanonicalType pros tipos SEM logica condicional (ver
@@ -544,14 +551,14 @@ def _parse_table_body(
     for item in split_top_level_commas(body):
         stripped = item.strip()
         upper = stripped.upper()
-        if upper.startswith("PRIMARY KEY"):
+        if starts_with_ddl_keyword(upper, "PRIMARY KEY"):
             cols_txt = strip_outer_parens(stripped[len("PRIMARY KEY") :].strip())
             col_names = [c.strip(' "') for c in cols_txt.split(",")]
             for cname in col_names:
                 col = next((c for c in columns if c.name == cname), None)
                 if col:
                     col.primary_key = True
-        elif upper.startswith("FOREIGN KEY"):
+        elif starts_with_ddl_keyword(upper, "FOREIGN KEY"):
             # Redshift NÃO tem cláusula ON DELETE/ON UPDATE nenhuma na gramática de FOREIGN KEY
             # (ver item 11 da docstring do módulo) — ancorado com `\s*$` no final (mesma técnica de
             # dialects/sqlserver.py) pra que uma FK com essas cláusulas (sintaxe de outro dialeto,
@@ -584,11 +591,11 @@ def _parse_table_body(
                         "cláusula tiver essas ações, não é sintaxe Redshift válida).",
                     )
                 )
-        elif upper.startswith("UNIQUE"):
+        elif starts_with_ddl_keyword(upper, "UNIQUE"):
             cols_txt = strip_outer_parens(stripped[len("UNIQUE") :].strip())
             col_names = [c.strip(' "') for c in cols_txt.split(",")]
             uniques.append(UniqueConstraint(name=None, columns=col_names))
-        elif upper.startswith("CHECK"):
+        elif starts_with_ddl_keyword(upper, "CHECK"):
             # Ver item 2 da docstring do módulo: Redshift não aceita CHECK em CREATE TABLE. A
             # cláusula é reconhecida (pra não virar uma "coluna" fantasma via `_parse_column`) mas
             # NUNCA populada em `checks` — só um finding registrando que existia na origem.
@@ -651,7 +658,27 @@ class RedshiftParser(DialectParser):
                 )
                 continue
 
+            alter_add = parse_alter_table_add_column(stmt)
+            if alter_add:
+                table_name, col_def = alter_add
+                table = schema.table(table_name)
+                if table is None:
+                    findings.append(
+                        ParseFinding(
+                            Ambiguity.UNRECOGNIZED_DDL,
+                            stmt,
+                            f"ALTER TABLE referencia tabela '{table_name}' não vista ainda.",
+                        )
+                    )
+                    continue
+                col, col_findings = _parse_column(col_def)
+                findings.extend(col_findings)
+                if col:
+                    table.columns.append(col)
+                continue
+
             m = _CREATE_VIEW_RE.match(stmt)
+
             if m:
                 schema.views.append(View(name=m.group(1), query=m.group(2).strip()))
                 continue
@@ -715,6 +742,13 @@ def _identity_base_type(col: Column) -> tuple[str, bool]:
     return "INTEGER", widened
 
 
+def _q(name: str) -> str:
+    """Quota `name` com aspa dupla SE colidir com palavra reservada — sem isso, Redshift recusa a
+    coluna/tabela com erro de sintaxe real (mesmo bug real achado migrando o schema de produção da
+    SiteFactory, ver dialects/mysql.py)."""
+    return quote_identifier_if_reserved(name, '"')
+
+
 def _render_column(col: Column) -> str:
     if col.auto_increment:
         base, _ = _identity_base_type(col)
@@ -760,7 +794,7 @@ def _render_column(col: Column) -> str:
     else:
         type_sql = _CANONICAL_TO_REDSHIFT.get(col.type, "VARCHAR(65535)")
 
-    parts = [col.name, type_sql]
+    parts = [_q(col.name), type_sql]
     if col.primary_key:
         parts.append("PRIMARY KEY")
     if not col.nullable and not col.primary_key:
@@ -869,9 +903,9 @@ class RedshiftRenderer(DialectRenderer):
                     )
 
             for fk in table.foreign_keys:
-                cols = ",".join(fk.columns)
-                ref_cols = ",".join(fk.ref_columns)
-                lines.append(f"FOREIGN KEY({cols}) REFERENCES {fk.ref_table}({ref_cols})")
+                cols = ",".join(_q(c) for c in fk.columns)
+                ref_cols = ",".join(_q(c) for c in fk.ref_columns)
+                lines.append(f"FOREIGN KEY({cols}) REFERENCES {_q(fk.ref_table)}({ref_cols})")
                 # Redshift não tem cláusula ON DELETE/ON UPDATE nenhuma na gramática de FOREIGN KEY
                 # (ver item 11 da docstring do módulo) — nunca fabricar uma cláusula que não existe;
                 # só avisa e omite, mesmo princípio de dialects/oracle.py pro ON UPDATE (mas aqui
@@ -890,7 +924,7 @@ class RedshiftRenderer(DialectRenderer):
                         )
 
             for uq in table.unique_constraints:
-                lines.append(f"UNIQUE({','.join(uq.columns)})")
+                lines.append(f"UNIQUE({','.join(_q(c) for c in uq.columns)})")
 
             # Redshift não suporta CHECK constraint em CREATE TABLE (ver item 2 da docstring do
             # módulo) — diferente de TODO outro dialeto deste projeto, nunca emitido; só um finding
@@ -906,7 +940,7 @@ class RedshiftRenderer(DialectRenderer):
                     )
                 )
 
-            statements.append(f"CREATE TABLE IF NOT EXISTS {table.name} (\n  " + ",\n  ".join(lines) + "\n)")
+            statements.append(f"CREATE TABLE IF NOT EXISTS {_q(table.name)} (\n  " + ",\n  ".join(lines) + "\n)")
 
             # Sem CREATE INDEX nenhum (ver item 5 da docstring do módulo: Redshift é motor colunar,
             # sem estrutura de índice tradicional) -- pra cada Index presente na IR (tipicamente
@@ -925,7 +959,7 @@ class RedshiftRenderer(DialectRenderer):
                 )
 
         for view in schema.views:
-            statements.append(f"CREATE OR REPLACE VIEW {view.name} AS {view.query}")
+            statements.append(f"CREATE OR REPLACE VIEW {_q(view.name)} AS {view.query}")
 
         for trigger in schema.triggers:
             findings.append(

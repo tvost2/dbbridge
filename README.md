@@ -2,7 +2,7 @@
 
 [![PyPI](https://img.shields.io/pypi/v/dbbridgekit)](https://pypi.org/project/dbbridgekit/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
-[![Tests](https://img.shields.io/badge/tests-1550%2B%20passing-brightgreen)]()
+[![Tests](https://img.shields.io/badge/tests-950%2B%20passing-brightgreen)]()
 
 Plataforma genérica de conversão, análise e migração entre bancos de dados, baseada numa
 **Intermediate Representation (IR)** canônica — não um conversor pareado por combinação de bancos.
@@ -17,8 +17,10 @@ Qualquer par de dialetos suportados passa pelo mesmo pipeline — inclusive entr
 ```bash
 pip install dbbridgekit
 dbbridge scan --from sqlite --to postgres ./meu-projeto     # o que quebra no destino?
-dbbridge translate --from sqlite --to postgres schema.sql   # traduz o schema
-dbbridge auto --from sqlite --to postgres schema.sql        # plano + migração + validação
+dbbridge translate --from sqlite --to postgres schema.sql   # traduz o schema (preview, não escreve nada)
+dbbridge execute-plan --from sqlite --to postgres schema.sql \
+    --apply-schema --target-dsn "host=localhost dbname=app" \
+    --source-dsn ./app.db --tables users leads              # aplica schema + migra dados + valida, tudo num comando
 ```
 
 Guia rápido com todos os fluxos: [QUICK_START.md](QUICK_START.md). Prefere interface web com
@@ -52,35 +54,25 @@ Mode agora também traduz a EXCEÇÃO nativa de cada driver (`sqlite3.IntegrityE
 IGUAL não importa qual banco está por trás do `connect()`. Ver [docs/guide.md](docs/guide.md#tradução-de-erros)
 pro mapeamento completo por dialeto.
 
-1.550+ testes, 88%+ de cobertura (`pytest --cov=dbbridge`). Os poucos pontos não cobertos são
-código genuinamente inalcançável (stubs de método abstrato, guard `if __name__ == "__main__"`) —
-ver [docs/guide.md](docs/guide.md#cobertura-de-testes).
+950+ testes, 86%+ de cobertura (`pytest --cov=dbbridge`). Os poucos pontos não cobertos são
+código genuinamente inalcançável (stubs de método abstrato, guard `if __name__ == "__main__"`) ou
+a fração de round-trip real dos executores NoSQL que só roda com Neo4j/Cassandra/OpenSearch
+locais acessíveis — ver [docs/guide.md](docs/guide.md#cobertura-de-testes).
 
-## Conversão definitiva (`eject`)
-
-`connect()`/`auto` fazem a aplicação rodar com o DBBridge no meio. `dbbridge eject` faz o oposto:
-analisa um projeto que hoje usa DBBridge (ou driver nativo/ORM/query builder qualquer) e reescreve
-o CÓDIGO da aplicação pra usar só o banco-alvo — ao final, o DBBridge deixa de ser dependência de
-runtime.
-
-```bash
-dbbridge eject ./meu-projeto --target postgres                                          # so analyze+dry-run
-dbbridge eject ./meu-projeto --target postgres --schema-file schema.sql --source-dialect sqlite --apply
-dbbridge eject ./meu-projeto --target postgres --schema-file schema.sql --source-dialect sqlite --finalize
-dbbridge eject ./meu-projeto --rollback
-```
-
-SQLite, PostgreSQL, MySQL, DuckDB, Snowflake, SQL Server, Oracle, DB2, MongoDB, Neo4j, Cassandra
-e OpenSearch são `fully_supported` (12 bancos — rewrite/migração/validação, com execução real
-testada contra instâncias de verdade nos NoSQL); Redis/ScyllaDB/Elasticsearch são `partial`
-(parser semântico parcial + Semantic Operation IR + Capability Analyzer + Strategy Planner +
-renderer/projetor real); CouchDB/Firestore/DynamoDB/JanusGraph têm blueprint semântico genérico;
-BigQuery/Redshift são `partial` (data warehouses — padrão de migração diferente, fora do escopo
-atual). Ver
-[docs/guide.md](docs/guide.md#conversão-definitiva-e-remoção-do-dbbridge-eject) pro fluxo completo
-e [docs/guide.md](docs/guide.md#camada-semântica-dbbridgesemantic) pra arquitetura semântica
-(Semantic IR -> Capability Analyzer -> Strategy Planner -> Renderer -> Validator), matriz de
-suporte por banco, segurança, rollback e limitações reais.
+SQLite, PostgreSQL, MySQL e DuckDB são `fully_supported` (schema + dados + validação por checksum +
+ida e volta ponta a ponta, provado pela suíte pública de testes). Snowflake e DBF são
+`migration_supported` (migração real de schema/dados testada contra uma instância de verdade, mas
+ainda sem a mesma prova de ponta a ponta que os quatro acima têm). MongoDB, Neo4j, Cassandra e
+OpenSearch são `rewrite_supported` (execução real testada contra instâncias de verdade via
+simulador/checksum, mas sem migração de schema/dados orquestrada, e sem `production_apply`, por
+decisão deliberada de segurança). SQL Server, Oracle, DB2, Redis, ScyllaDB, Elasticsearch, BigQuery
+e Redshift são `partial` (parser semântico real, mas sem validação contra servidor de verdade
+nesta versão); CouchDB, Firestore, DynamoDB e JanusGraph também são `partial`, mas já com renderer
+real e testado (índices Mango/partition+sort key/coleções e subcoleções/Gremlin) — falta só a
+execução validada contra um servidor de verdade pra subir de nível. Ver
+[docs/compatibility-matrix.md](docs/compatibility-matrix.md) pra matriz completa de suporte por
+banco e [docs/guide.md](docs/guide.md#renderers-reais-pra-famílias-nosql-automationtargetpy-automationexecutionpy)
+pros renderers reais de cada família NoSQL.
 
 ## Instalação
 
@@ -150,25 +142,13 @@ dbbridge validate --from sqlite --to postgres \
 ```
 
 Copia em lotes, nunca faz `DROP`/`TRUNCATE`, sempre acrescenta. `validate` compara contagens e
-checksum (SHA-256) linha a linha quando a tabela é pequena o bastante.
+checksum (SHA-256) linha a linha quando a tabela é pequena o bastante. Pra rodar schema + dados +
+validação num comando só, use `execute-plan --apply-schema --source-dsn ... --tables ...` (ver
+abaixo).
 
-### Planejar uma transição de stack
+### Planejar e simular uma transição de stack
 
 ```bash
-dbbridge auto --from sqlite --to postgres schema.sql --target-dsn "host=localhost dbname=app"
-dbbridge auto --from sqlite --to postgres schema.sql \
-    --source-dsn ./app.db --target-dsn "host=localhost dbname=app" --tables users leads
-dbbridge auto --from sqlite --to postgres schema.sql \
-    --code-path ./meu_projeto --ai \
-    --ai-endpoint https://seu-backend.example.com/dbbridge/advise \
-    --client-token "$DBBRIDGE_CLIENT_TOKEN"
-dbbridge auto --from sqlite --to postgres schema.sql \
-    --code-path ./meu_projeto --authorize-code --target-dsn "host=localhost dbname=app"
-dbbridge auto --from sqlite --to mongodb schema.sql \
-    --mongo-target-uri mongodb://localhost:27017 --mongo-temporary-database dbbridge_simulation
-dbbridge auto --from sqlite --to mongodb schema.sql --ai-conciliation \
-    --ai-endpoint https://seu-backend.example.com/dbbridge/advise \
-    --client-token "$DBBRIDGE_CLIENT_TOKEN"
 dbbridge targets --json
 dbbridge billing-plan --json
 dbbridge plan --from sqlite --to mysql schema.sql --json
@@ -179,37 +159,26 @@ dbbridge simulate --from postgres --to mongodb \
     --temporary-database dbbridge_simulation
 dbbridge execute-plan --from sqlite --to sqlite schema.sql --json
 dbbridge execute-plan --from sqlite --to sqlite schema.sql --apply-schema --target-dsn ./target.db
+dbbridge execute-plan --from sqlite --to postgres schema.sql \
+    --apply-schema --target-dsn "host=localhost dbname=app" \
+    --source-dsn ./app.db --tables users leads --json
 ```
 
-`auto` é o caminho principal: planeja, aplica schema quando `--target-dsn` é passado, migra dados
-quando `--source-dsn --tables` também são passados e valida contagens. Sem `--target-dsn`, ele vira
-dry-run. Com `--code-path`, ele detecta conflitos no código Python; com `--ai`, pede sugestões ao
-seu backend de IA usando `--ai-endpoint`/`--client-token`; com `--authorize-code`, aplica só
-codemods seguros com backup. `OPENAI_API_KEY` é aceito apenas como modo desenvolvimento local; em
-cliente/produção, a chave secreta deve ficar no seu backend.
+`plan` gera o plano semântico de transição de stack (schema + roteamento pra família de destino
+certa — relacional, documento, grafo, chave-valor, wide-column ou busca) — sempre um preview primeiro,
+nunca aplica nada sozinho. `execute-plan` executa esse plano: dry-run por padrão, schema real no
+destino com `--apply-schema --target-dsn`, e com `--source-dsn`/`--tables` também migra os dados e
+valida contagens/checksum na mesma chamada — schema, dados e validação de ponta a ponta, sem precisar
+encadear `execute-plan` + `migrate-data` + `validate` manualmente.
 
-Para destino documental (`--to mongodb`), passar `--mongo-target-uri` aciona a simulação REAL
-(PyMongo, ou `memory://` sem precisar do driver instalado) em vez de só devolver o blueprint —
-`--mongo-temporary-database`/`--mongo-environment`/`--mongo-keep-simulation`/
-`--mongo-confirm-production` controlam o mesmo comportamento que o comando `simulate` já expõe.
-`--ai-conciliation` é mais granular que `--ai`: concilia decisão por decisão (embed/reference,
-particionamento) com o `hybrid.py`, e qualquer conflito entre a IA e uma decisão determinística
-(`origin="rule"`) já tomada pelo planner bloqueia o resultado (`result.ok=False`) em vez de ser
-resolvido sozinho. Os dois gates de segurança que impedem aplicação real em produção (schema
-`BLOCKED` e o hard-block relacional em `executor.py`) continuam intactos e independentes disso.
+Para destino documental (`--to mongodb`), `simulate` valida documentos em banco temporário ou em
+memória (`memory://`) — com `dbbridgekit[mongodb]` instalado e uma URI real, conecta via PyMongo,
+cria o database temporário, carrega amostras, cria índices, confere contagens e remove o database
+no final, exceto quando `--keep-simulation` é usado. `apply` NoSQL continua bloqueado nesta fase.
 
-O catálogo comercial é intencionalmente enxuto: SQLite, PostgreSQL, MySQL e MongoDB. Targets fora
-desse conjunto podem ser planejados manualmente como blueprint experimental, mas não aparecem como
-produto suportado até terem adaptador e teste de integração.
-
-MongoDB é o primeiro adaptador NoSQL materializável: o blueprint vira especificação de coleções,
-`$jsonSchema`, índices e plano de carga idempotente. `simulate` (ou `auto --mongo-target-uri`)
-valida documentos em banco temporário ou em memória (`memory://`). Com `dbbridgekit[mongodb]`
-instalado e uma URI real, ele conecta via PyMongo, cria o database temporário, carrega amostras, cria índices,
-confere contagens e remove o database no final, exceto quando `--keep-simulation` é usado.
-`apply` NoSQL continua bloqueado nesta fase.
-
-O empacotamento comercial do modo `auto` está em [docs/billing-plan.md](docs/billing-plan.md).
+`dbbridge targets` cobre todo o catálogo registrado (22 bancos) — cada campo (`apply_schema`,
+`data_migration`, `production_ready`, etc.) é derivado mecanicamente do mesmo registro honesto de
+`refactor/capabilities.py`, nunca uma segunda lista mantida à mão que pode divergir da real.
 
 ### Compatibility Mode (código antigo continua rodando)
 
@@ -230,11 +199,12 @@ from dbbridge.errors import UniqueViolationError
 try:
     db.execute("INSERT INTO users(email) VALUES (?)", (email,))
 except UniqueViolationError:
-    ...  # mesmo código pra sqlite, postgres, mysql ou mongodb — troca de banco sem atrito
+    ...  # mesmo código não importa qual banco está por trás — troca de destino sem atrito
 ```
 
-`target_dialect` aceita `"sqlite"`, `"postgres"` ou `"mysql"` hoje (o mesmo `connect()`, só
-trocando essa string, sem mudar mais nada no resto do código de cima).
+`target_dialect` aceita `"sqlite"`, `"postgres"`, `"mysql"`, `"duckdb"`, `"snowflake"` ou
+`"sqlserver"` hoje (o mesmo `connect()`, só trocando essa string, sem mudar mais nada no resto do
+código de cima).
 
 ## Exemplos executáveis
 
@@ -252,28 +222,29 @@ da stdlib; o último precisa de um PostgreSQL acessível via a variável de ambi
 
 ```txt
 dbbridge/
-  cli.py                   # scan|report|translate|patch|apply|migrate-data|validate|rollback|doctor|dialects
+  cli.py                     # scan|report|translate|plan|advise|simulate|execute-plan|patch|apply|
+                              # migrate-data|validate|rollback|targets|billing-plan|doctor|dialects
   core/
-    ir.py                  # Schema, Table, Column, ForeignKey, UniqueConstraint, CheckConstraint, Index, View, Trigger, Enum
-    types.py                # CanonicalType, Ambiguity
-    parser.py / renderer.py # contratos + registry (register_parser/get_parser/available_parsers, idem renderer)
-    planner.py              # translate(sql, source, target) — o pipeline completo numa função
-  dialects/
-    sqlite.py, postgres.py  # implementados
-    mysql.py               # dialeto SQL comercial adicional
-  scanner/scanner.py        # AST — encontra SQL arriscado por par de dialetos
-  codemod/codemod.py         # AST — reescreve só literais simples sem ambiguidade
+    ir.py                    # Schema, Table, Column, ForeignKey, UniqueConstraint, CheckConstraint, Index, View, Trigger, Enum
+    types.py                 # CanonicalType, Ambiguity
+    parser.py / renderer.py  # contratos + registry (register_parser/get_parser/available_parsers, idem renderer)
+    planner.py                # translate(sql, source, target) — o pipeline completo numa função
+    sql_lex.py                 # split respeitando parênteses/aspas, quoting defensivo de identificador reservado
+  dialects/                   # 10 dialetos relacionais (sqlite, postgres, mysql, oracle, sqlserver,
+                              # db2, duckdb, snowflake, bigquery, redshift) + dbf (fonte só-leitura) + redis (fonte)
+  scanner/scanner.py           # AST — encontra SQL arriscado por par de dialetos
+  codemod/codemod.py            # AST — reescreve só literais simples sem ambiguidade
   migration/
-    schema_migration.py     # traduz + aplica DDL (aditivo, nunca DROP/TRUNCATE)
-    data_migration.py        # copia dados em lotes
-    validator.py              # contagens + checksum
-    rollback.py                # restaura código a partir de backup
-  compat/runtime.py          # connect() — Compatibility Mode
-  reports/report.py           # normaliza qualquer resultado pra texto/JSON
-  automation/planner.py       # plano semântico SQL->SQL e blueprints SQL->NoSQL
-  automation/executor.py      # executor seguro: dry-run, gates de revisão e aplicação controlada
-  automation/auto.py          # fluxo único: planejar -> aplicar schema -> migrar dados -> validar
-  automation/advisor.py       # readiness report + sugestões opcionais via OpenAI
+    schema_migration.py        # traduz + aplica DDL (aditivo, nunca DROP/TRUNCATE)
+    data_migration.py           # copia dados em lotes
+    validator.py                 # contagens + checksum
+    rollback.py                   # restaura código a partir de backup
+  compat/runtime.py             # connect() — Compatibility Mode (sqlite/postgres/mysql/duckdb/snowflake/sqlserver)
+  reports/report.py              # normaliza qualquer resultado pra texto/JSON
+  automation/planner.py          # plano semântico SQL->SQL e blueprints SQL->NoSQL
+  automation/executor.py         # executor seguro: dry-run, gates de revisão e aplicação controlada
+  automation/advisor.py          # readiness report + sugestões opcionais via OpenAI
+  refactor/capabilities.py       # registro honesto de capacidade por banco (usado por `targets`/`plan`)
 ```
 
 Por que IR em vez de conversores pareados: com N dialetos, um conversor direto por par cresce O(N²)
@@ -294,10 +265,10 @@ outros já implementados.
 
 ## Fases
 
-1. **IR + SQLite/PostgreSQL/MySQL** — atual: parser/renderer dos três dialetos,
-   scanner, codemod, migração de schema/dados, validação por checksum, rollback, CLI,
-   Compatibility Mode para SQLite/PostgreSQL/MySQL, tradução de erro canônica pros quatro
-   dialetos comerciais (ver [docs/guide.md](docs/guide.md#tradução-de-erros)).
+1. **IR + SQLite/PostgreSQL/MySQL/DuckDB `fully_supported`** — atual: parser/renderer real pra 10
+   dialetos relacionais, scanner, codemod, migração de schema/dados, validação por checksum,
+   rollback, CLI, Compatibility Mode (SQLite/PostgreSQL/MySQL/DuckDB/Snowflake/SQL Server),
+   tradução de erro canônica (ver [docs/guide.md](docs/guide.md#tradução-de-erros)).
 2. Ampliar a IR semântica para mais recursos SQL: schemas/namespaces, sequences, computed columns,
    partial indexes, collations, policies, stored procedures como artefatos de revisão e metadados
    físicos preserváveis.

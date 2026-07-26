@@ -260,3 +260,49 @@ def test_roundtrip_sqlite_to_sqlite_preserves_structure():
     assert t1.column("name").length == t2.column("name").length
     assert t1.column("price").precision == t2.column("price").precision
     assert t1.column("price").scale == t2.column("price").scale
+
+
+def test_column_names_starting_with_constraint_keywords_are_not_misparsed():
+    """Bug real encontrado migrando o schema de producao de verdade da plataforma SiteFactory
+    (157 tabelas): `checked_in_at` virava `CHECKED_IN_AT` em maiusculas, que era confundido com
+    inicio de uma clausula CHECK de tabela (`"CHECKED_IN_AT".startswith("CHECK")`); mesmo problema
+    real pra `unique_id`/`unique_code` contra UNIQUE. Regressao usando a DDL exata da tabela real
+    `academia_checkins` que disparou o bug."""
+    sql = (
+        "CREATE TABLE academia_checkins(\n"
+        "        id INTEGER PRIMARY KEY AUTOINCREMENT, membership_id INTEGER NOT NULL, "
+        "checked_in_at TEXT NOT NULL)"
+    )
+    result = _parse(sql)
+    assert result.ok
+    table = result.schema.table("academia_checkins")
+    assert table is not None
+    assert [c.name for c in table.columns] == ["id", "membership_id", "checked_in_at"]
+    assert table.check_constraints == []
+
+    sql2 = "CREATE TABLE t(id INTEGER PRIMARY KEY, unique_code TEXT, uniqueness_score REAL)"
+    result2 = _parse(sql2)
+    assert result2.ok
+    table2 = result2.schema.table("t")
+    assert [c.name for c in table2.columns] == ["id", "unique_code", "uniqueness_score"]
+    assert table2.unique_constraints == []
+
+
+def test_alter_table_add_column_appends_to_existing_table():
+    """Extensao real de catalogo: ALTER TABLE ADD COLUMN (a evolucao de schema mais comum em
+    qualquer app real) -- reaproveita o mesmo _parse_column ja usado dentro de CREATE TABLE."""
+    result = _parse('CREATE TABLE t(id INTEGER PRIMARY KEY); ALTER TABLE t ADD COLUMN nickname TEXT;')
+    assert result.ok
+    table = result.schema.table("t")
+    assert table is not None
+    assert "nickname" in [c.name for c in table.columns]
+
+
+def test_alter_table_add_constraint_is_never_misparsed_as_column():
+    """Guarda contra a mesma classe de bug do keyword-boundary: ADD CONSTRAINT/PRIMARY KEY/etc NAO
+    pode virar uma coluna bogus chamada 'CONSTRAINT'/'PRIMARY' -- fica como finding honesto."""
+    result = _parse("CREATE TABLE t(id INTEGER PRIMARY KEY, other INTEGER); "
+                     "ALTER TABLE t ADD CONSTRAINT ck CHECK (other > 0);")
+    table = result.schema.table("t")
+    assert [c.name for c in table.columns] == ["id", "other"]
+    assert any(f.kind.value == "unrecognized_ddl" for f in result.findings)

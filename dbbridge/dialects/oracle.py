@@ -48,7 +48,14 @@ from ..core.ir import (
 )
 from ..core.parser import DialectParser, ParseFinding, ParseResult, register_parser
 from ..core.renderer import DialectRenderer, RenderFinding, RenderResult, register_renderer
-from ..core.sql_lex import split_statements, split_top_level_commas, strip_outer_parens
+from ..core.sql_lex import (
+    parse_alter_table_add_column,
+    quote_identifier_if_reserved,
+    split_statements,
+    split_top_level_commas,
+    starts_with_ddl_keyword,
+    strip_outer_parens,
+)
 from ..core.types import Ambiguity, CanonicalType
 
 # Vocabulario de tipos Oracle -> CanonicalType, MENOS o `NUMBER` — que precisa de bucketing por
@@ -228,14 +235,14 @@ def _parse_table_body(
     for item in split_top_level_commas(body):
         stripped = item.strip()
         upper = stripped.upper()
-        if upper.startswith("PRIMARY KEY"):
+        if starts_with_ddl_keyword(upper, "PRIMARY KEY"):
             cols_txt = strip_outer_parens(stripped[len("PRIMARY KEY") :].strip())
             col_names = [c.strip(' "') for c in cols_txt.split(",")]
             for cname in col_names:
                 col = next((c for c in columns if c.name == cname), None)
                 if col:
                     col.primary_key = True
-        elif upper.startswith("FOREIGN KEY"):
+        elif starts_with_ddl_keyword(upper, "FOREIGN KEY"):
             # Oracle so tem ON DELETE CASCADE / ON DELETE SET NULL — nenhuma outra acao, e NENHUMA
             # clausula ON UPDATE existe na gramatica (limitacao real do banco, ver docstring do
             # modulo). Por isso o regex nem tem grupo pra ON UPDATE: nao ha o que capturar, entao
@@ -261,11 +268,11 @@ def _parse_table_body(
                 )
             else:
                 findings.append(ParseFinding(Ambiguity.UNRECOGNIZED_DDL, stripped, "FOREIGN KEY não reconhecida."))
-        elif upper.startswith("UNIQUE"):
+        elif starts_with_ddl_keyword(upper, "UNIQUE"):
             cols_txt = strip_outer_parens(stripped[len("UNIQUE") :].strip())
             col_names = [c.strip(' "') for c in cols_txt.split(",")]
             uniques.append(UniqueConstraint(name=None, columns=col_names))
-        elif upper.startswith("CHECK"):
+        elif starts_with_ddl_keyword(upper, "CHECK"):
             expr = strip_outer_parens(stripped[len("CHECK") :].strip())
             checks.append(CheckConstraint(name=None, expression=expr))
         else:
@@ -301,7 +308,27 @@ class OracleParser(DialectParser):
                 )
                 continue
 
+            alter_add = parse_alter_table_add_column(stmt)
+            if alter_add:
+                table_name, col_def = alter_add
+                table = schema.table(table_name)
+                if table is None:
+                    findings.append(
+                        ParseFinding(
+                            Ambiguity.UNRECOGNIZED_DDL,
+                            stmt,
+                            f"ALTER TABLE referencia tabela '{table_name}' não vista ainda.",
+                        )
+                    )
+                    continue
+                col, col_findings = _parse_column(col_def)
+                findings.extend(col_findings)
+                if col:
+                    table.columns.append(col)
+                continue
+
             m = _CREATE_INDEX_RE.match(stmt)
+
             if m:
                 is_unique, idx_name, table_name, cols_txt = m.groups()
                 cols = [c.strip(' "') for c in cols_txt.split(",")]
@@ -379,6 +406,13 @@ def _numeric_base_type(col: Column) -> str:
     return "NUMBER"
 
 
+def _q(name: str) -> str:
+    """Quota `name` com aspa dupla SE colidir com palavra reservada — sem isso, Oracle recusa a
+    coluna/tabela com erro de sintaxe real (mesmo bug real achado migrando o schema de produção da
+    SiteFactory, ver dialects/mysql.py)."""
+    return quote_identifier_if_reserved(name, '"')
+
+
 def _render_column(col: Column) -> str:
     if col.primary_key and col.auto_increment:
         # Sintaxe ANSI GENERATED ... AS IDENTITY (Oracle 12c+) — "BY DEFAULT" (nao "ALWAYS") pra
@@ -414,7 +448,7 @@ def _render_column(col: Column) -> str:
     else:
         type_sql = _CANONICAL_TO_ORACLE.get(col.type, "CLOB")
 
-    parts = [col.name, type_sql]
+    parts = [_q(col.name), type_sql]
     if col.primary_key:
         parts.append("PRIMARY KEY")
     if not col.nullable and not col.primary_key:
@@ -425,7 +459,7 @@ def _render_column(col: Column) -> str:
         parts.append(f"DEFAULT {col.default}")
     if col.type == CanonicalType.ENUM and col.enum_values:
         values = ",".join(f"'{v}'" for v in col.enum_values)
-        parts.append(f"CHECK({col.name} IN ({values}))")
+        parts.append(f"CHECK({_q(col.name)} IN ({values}))")
     return " ".join(parts)
 
 
@@ -453,9 +487,9 @@ class OracleRenderer(DialectRenderer):
                         )
                     )
             for fk in table.foreign_keys:
-                cols = ",".join(fk.columns)
-                ref_cols = ",".join(fk.ref_columns)
-                clause = f"FOREIGN KEY({cols}) REFERENCES {fk.ref_table}({ref_cols})"
+                cols = ",".join(_q(c) for c in fk.columns)
+                ref_cols = ",".join(_q(c) for c in fk.ref_columns)
+                clause = f"FOREIGN KEY({cols}) REFERENCES {_q(fk.ref_table)}({ref_cols})"
                 if fk.on_delete:
                     clause += f" ON DELETE {fk.on_delete}"
                 if fk.on_update:
@@ -472,18 +506,19 @@ class OracleRenderer(DialectRenderer):
                     )
                 lines.append(clause)
             for uq in table.unique_constraints:
-                lines.append(f"UNIQUE({','.join(uq.columns)})")
+                lines.append(f"UNIQUE({','.join(_q(c) for c in uq.columns)})")
             for chk in table.check_constraints:
                 lines.append(f"CHECK({chk.expression})")
             # Sem "IF NOT EXISTS": so o Oracle 23c+ suporta essa clausula em CREATE TABLE/INDEX (ver
             # docstring do modulo) — gera DDL "puro" pra cobrir a faixa ampla de instalacoes 12c-21c.
-            statements.append(f"CREATE TABLE {table.name} (\n  " + ",\n  ".join(lines) + "\n)")
+            statements.append(f"CREATE TABLE {_q(table.name)} (\n  " + ",\n  ".join(lines) + "\n)")
             for idx in table.indexes:
                 kind = "UNIQUE INDEX" if idx.unique else "INDEX"
-                statements.append(f"CREATE {kind} {idx.name} ON {table.name}({','.join(idx.columns)})")
+                idx_cols = ",".join(_q(c) for c in idx.columns)
+                statements.append(f"CREATE {kind} {_q(idx.name)} ON {_q(table.name)}({idx_cols})")
 
         for view in schema.views:
-            statements.append(f"CREATE OR REPLACE VIEW {view.name} AS {view.query}")
+            statements.append(f"CREATE OR REPLACE VIEW {_q(view.name)} AS {view.query}")
 
         for trigger in schema.triggers:
             findings.append(

@@ -35,7 +35,14 @@ from ..core.ir import (
 )
 from ..core.parser import DialectParser, ParseFinding, ParseResult, register_parser
 from ..core.renderer import DialectRenderer, RenderFinding, RenderResult, register_renderer
-from ..core.sql_lex import split_statements, split_top_level_commas, strip_outer_parens
+from ..core.sql_lex import (
+    parse_alter_table_add_column,
+    quote_identifier_if_reserved_bracket,
+    split_statements,
+    split_top_level_commas,
+    starts_with_ddl_keyword,
+    strip_outer_parens,
+)
 from ..core.types import Ambiguity, CanonicalType
 
 # Vocabulario de tipos T-SQL -> CanonicalType. Todos os tipos T-SQL relevantes sao de UMA palavra
@@ -205,13 +212,13 @@ def _parse_table_body(
     for item in split_top_level_commas(body):
         stripped = item.strip()
         upper = stripped.upper()
-        if upper.startswith("PRIMARY KEY"):
+        if starts_with_ddl_keyword(upper, "PRIMARY KEY"):
             cols_txt = strip_outer_parens(stripped[len("PRIMARY KEY") :].strip())
             for cname in (_strip_identifier(c) for c in cols_txt.split(",")):
                 col = next((c for c in columns if c.name == cname), None)
                 if col:
                     col.primary_key = True
-        elif upper.startswith("FOREIGN KEY"):
+        elif starts_with_ddl_keyword(upper, "FOREIGN KEY"):
             # Ancorado com `\s*$` no final (diferente de dialects/postgres.py, que nao ancora) -
             # bug real evitado aqui: `_FK_ACTION` de proposito NAO inclui RESTRICT (nao existe em
             # T-SQL). Sem o `$`, `re.match` aceitaria "...REFERENCES sites(id) ON DELETE RESTRICT"
@@ -240,10 +247,10 @@ def _parse_table_body(
                 )
             else:
                 findings.append(ParseFinding(Ambiguity.UNRECOGNIZED_DDL, stripped, "FOREIGN KEY nao reconhecida."))
-        elif upper.startswith("UNIQUE"):
+        elif starts_with_ddl_keyword(upper, "UNIQUE"):
             cols_txt = strip_outer_parens(stripped[len("UNIQUE") :].strip())
             uniques.append(UniqueConstraint(name=None, columns=[_strip_identifier(c) for c in cols_txt.split(",")]))
-        elif upper.startswith("CHECK"):
+        elif starts_with_ddl_keyword(upper, "CHECK"):
             expr = strip_outer_parens(stripped[len("CHECK") :].strip())
             checks.append(CheckConstraint(name=None, expression=expr))
         else:
@@ -279,7 +286,27 @@ class SqlServerParser(DialectParser):
                 )
                 continue
 
+            alter_add = parse_alter_table_add_column(stmt)
+            if alter_add:
+                table_name, col_def = alter_add
+                table = schema.table(table_name)
+                if table is None:
+                    findings.append(
+                        ParseFinding(
+                            Ambiguity.UNRECOGNIZED_DDL,
+                            stmt,
+                            f"ALTER TABLE referencia tabela '{table_name}' não vista ainda.",
+                        )
+                    )
+                    continue
+                col, col_findings = _parse_column(col_def)
+                findings.extend(col_findings)
+                if col:
+                    table.columns.append(col)
+                continue
+
             m = _CREATE_INDEX_RE.match(stmt)
+
             if m:
                 is_unique, idx_name_raw, table_name_raw, cols_txt = m.groups()
                 idx_name = _strip_identifier(idx_name_raw)
@@ -358,15 +385,32 @@ def _render_fk_action(action: str | None) -> str | None:
     return normalized
 
 
+def _q(name: str) -> str:
+    """Quota `name` com colchetes SE colidir com palavra reservada — sem isso, SQL Server recusa a
+    coluna/tabela com erro de sintaxe real (mesmo bug real achado migrando o schema de produção da
+    SiteFactory, ver dialects/mysql.py)."""
+    return quote_identifier_if_reserved_bracket(name)
+
+
 def _render_column(col: Column) -> str:
     if col.type == CanonicalType.VARCHAR and col.length:
         type_sql = f"NVARCHAR({col.length})"
+    elif col.type == CanonicalType.VARCHAR:
+        # Bug real encontrado migrando um schema de producao de verdade (SiteFactory, coluna
+        # `builders.name VARCHAR` vinda do SQLite, sem tamanho — SQLite aceita VARCHAR sem tamanho
+        # como afinidade de tipo pura): sem este ramo, `_CANONICAL_TO_SQLSERVER.get(...)` abaixo
+        # devolve o "NVARCHAR" puro do mapa (a chave EXISTE, entao o default do `.get()` nunca
+        # entra em jogo) — SQL Server exige tamanho explicito ou MAX em CREATE TABLE, "NVARCHAR"
+        # sozinho e erro de sintaxe. NVARCHAR(MAX) e o tipo genuinamente ilimitado do proprio motor
+        # (nenhum teto arbitrario que arrisque truncar dado real) — mesmo principio de
+        # dialects/oracle.py/dialects/db2.py pro mesmo problema.
+        type_sql = "NVARCHAR(MAX)"
     elif col.type == CanonicalType.NUMERIC and col.precision:
         type_sql = f"NUMERIC({col.precision}{',' + str(col.scale) if col.scale else ''})"
     else:
         type_sql = _CANONICAL_TO_SQLSERVER.get(col.type, "NVARCHAR(MAX)")
 
-    parts = [col.name, type_sql]
+    parts = [_q(col.name), type_sql]
     if col.auto_increment:
         # IDENTITY tem que vir logo apos o tipo (antes de PRIMARY KEY/NOT NULL/etc) - e a unica
         # posicao valida na gramatica T-SQL, diferente do Postgres onde GENERATED ... AS IDENTITY
@@ -382,7 +426,7 @@ def _render_column(col: Column) -> str:
         parts.append(f"DEFAULT {col.default}")
     if col.type == CanonicalType.ENUM and col.enum_values:
         values = ",".join(f"'{v}'" for v in col.enum_values)
-        parts.append(f"CHECK({col.name} IN ({values}))")
+        parts.append(f"CHECK({_q(col.name)} IN ({values}))")
     return " ".join(parts)
 
 
@@ -396,9 +440,9 @@ class SqlServerRenderer(DialectRenderer):
         for table in schema.tables:
             lines = [_render_column(c) for c in table.columns]
             for fk in table.foreign_keys:
-                cols = ",".join(fk.columns)
-                ref_cols = ",".join(fk.ref_columns)
-                clause = f"FOREIGN KEY({cols}) REFERENCES {fk.ref_table}({ref_cols})"
+                cols = ",".join(_q(c) for c in fk.columns)
+                ref_cols = ",".join(_q(c) for c in fk.ref_columns)
+                clause = f"FOREIGN KEY({cols}) REFERENCES {_q(fk.ref_table)}({ref_cols})"
                 on_delete = _render_fk_action(fk.on_delete)
                 on_update = _render_fk_action(fk.on_update)
                 if on_delete:
@@ -407,21 +451,22 @@ class SqlServerRenderer(DialectRenderer):
                     clause += f" ON UPDATE {on_update}"
                 lines.append(clause)
             for uq in table.unique_constraints:
-                lines.append(f"UNIQUE({','.join(uq.columns)})")
+                lines.append(f"UNIQUE({','.join(_q(c) for c in uq.columns)})")
             for chk in table.check_constraints:
                 lines.append(f"CHECK({chk.expression})")
             # Sem "IF NOT EXISTS": T-SQL nao tem essa clausula pra CREATE TABLE (diferente de
             # Postgres/MySQL) - emitir isso seria SQL invalido, nao uma conveniencia portavel.
-            statements.append(f"CREATE TABLE {table.name} (\n  " + ",\n  ".join(lines) + "\n)")
+            statements.append(f"CREATE TABLE {_q(table.name)} (\n  " + ",\n  ".join(lines) + "\n)")
             for idx in table.indexes:
                 kind = "UNIQUE INDEX" if idx.unique else "INDEX"
-                statements.append(f"CREATE {kind} {idx.name} ON {table.name}({','.join(idx.columns)})")
+                idx_cols = ",".join(_q(c) for c in idx.columns)
+                statements.append(f"CREATE {kind} {_q(idx.name)} ON {_q(table.name)}({idx_cols})")
 
         for view in schema.views:
             # CREATE VIEW puro, nao "CREATE OR ALTER VIEW" (valido desde 2016 SP1+, mas menos
             # portavel/mais recente) nem "CREATE OR REPLACE VIEW" (nao existe em T-SQL - isso e
             # sintaxe Postgres/MySQL, emitir aqui seria erro de sintaxe).
-            statements.append(f"CREATE VIEW {view.name} AS {view.query}")
+            statements.append(f"CREATE VIEW {_q(view.name)} AS {view.query}")
 
         for trigger in schema.triggers:
             findings.append(
